@@ -25,6 +25,7 @@ from indextts.utils.front import TextNormalizer
 from indextts.utils.tokenizer import get_tokenizer, lang_to_token
 from indextts.utils.ja_g2p import JapaneseG2PProcessor
 from indextts.utils.nemo_tn import normalize_text as nemo_text_normalize
+from indextts.utils.km_tn import normalize_khmer_text
 
 from indextts.s2mel.modules.commons import load_checkpoint2, MyModel
 from indextts.s2mel.modules.bigvgan import bigvgan
@@ -436,7 +437,7 @@ class IndexTTS2:
             if atomic:
                 chunks.append(piece)
                 continue
-            for part in re.split(r'(?<=[，。！？、；：,\.!\?;:\n])', piece):
+            for part in re.split(r'(?<=[，。！？、；：,\.!\?;:។៕៖\n])', piece):
                 if not part:
                     continue
                 if self._token_len(part) <= budget:
@@ -470,7 +471,7 @@ class IndexTTS2:
         and contains no punctuation, it is kept as-is to avoid mid-word splits."""
         import re
         # Split while keeping the delimiter attached to the preceding segment
-        parts = re.split(r'(?<=[，。！？、；：,\.!\?;:\n])', text)
+        parts = re.split(r'(?<=[，。！？、；：,\.!\?;:។៕៖\n])', text)
         segments = []
         current = ""
         for part in parts:
@@ -702,6 +703,8 @@ class IndexTTS2:
                 text = self.text_process.normalize(text)
             elif lang.lower() in ['ja', 'es']:
                 text = nemo_text_normalize(text, lang.lower())
+            elif lang.lower() == 'km':
+                text = normalize_khmer_text(text)
             print(f'text after normalization: {text}')
 
         if lang.lower() in ['ja', 'zh', 'zhen', 'en']:

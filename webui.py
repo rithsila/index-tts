@@ -811,7 +811,7 @@ with gr.Blocks(
                 )
                 if IS_V25:
                     lang_dropdown = gr.Dropdown(
-                        choices=["ZH", "EN", "JA", "AR", "ES"],
+                        choices=["ZH", "EN", "JA", "AR", "ES", "KM"],
                         value="ZH",
                         label=i18n("语言"),
                     )
