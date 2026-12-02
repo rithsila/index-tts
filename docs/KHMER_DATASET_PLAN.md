@@ -16,7 +16,28 @@ Goal: Expand Khmer (`km`) training data from **2.72 hours** to **15–25 hours**
 
 ---
 
-## 2. Verified Open Khmer Datasets (Ungated, Ready to Download)
+## 2. Hours Needed & How Voice Reference Works
+
+### Hours Needed vs Voice Quality
+
+| Hours of Clean Khmer Audio | Expected Voice Quality |
+| :--- | :--- |
+| **2–3 hours** *(current)* | Weak / broken pronunciation |
+| **15–30 hours** *(FLEURS + Iany + OpenSLR-42)* | Clear, understandable Khmer speech |
+| **50–100 hours** *(+ `rinabuoy/khmer-speech-dataset`)* | Natural, smooth, close to EN / ZH / JA |
+| **500+ hours** *(full multi-speaker)* | Commercial / studio level |
+
+*Note:* Official EN, ZH, and JA models used **tens of thousands of hours**. Because we fine-tune on top of that trained model, Khmer only needs **15–100 hours** of clean audio + accurate text.
+
+### Voice Reference (Microphone) vs Training
+
+- Speaking into **`Voice Reference`** in WebUI does **not** train the model — it only clones that speaker's tone for one **`Synthesize`** click.
+- Training runs offline with `tools/finetune_khmer_gpt.py` on saved `.wav` + text datasets (`outputs/khmer_combined`).
+- Once Khmer is trained, a clean **5–10 second** microphone clip in **`Voice Reference`** is enough to clone your own voice.
+
+---
+
+## 3. Verified Open Khmer Datasets (Ungated, Ready to Download)
 
 | Dataset | Repo / Source | Clips & Hours | Columns | Notes |
 | :--- | :--- | :--- | :--- | :--- |
@@ -30,7 +51,7 @@ Goal: Expand Khmer (`km`) training data from **2.72 hours** to **15–25 hours**
 
 ---
 
-## 3. Phase A: Code Updates on Mac (~15 min)
+## 4. Phase A: Code Updates on Mac (~15 min)
 
 1. Update `tools/prepare_khmer_dataset.py`:
    - Load `google/fleurs` from parquet (`revision="refs/convert/parquet"`) so it works on `datasets>=4.0`, and support `--split all` (`train+validation+test`).
@@ -46,7 +67,7 @@ Goal: Expand Khmer (`km`) training data from **2.72 hours** to **15–25 hours**
 
 ---
 
-## 4. Phase B: Download, Merge & Extract on `win-pc` (~45–60 min)
+## 5. Phase B: Download, Merge & Extract on `win-pc` (~45–60 min)
 
 Run these commands inside `C:\Users\$\index-tts` on `win-pc`:
 
@@ -73,7 +94,7 @@ Run these commands inside `C:\Users\$\index-tts` on `win-pc`:
 
 ---
 
-## 5. Phase C: Re-train LoRA GPT on `win-pc` (~2–4 hours)
+## 6. Phase C: Re-train LoRA GPT on `win-pc` (~2–4 hours)
 
 > **Important:** Restore the original base checkpoint (`checkpoints_25\gpt.pth.bak` -> `checkpoints_25\gpt.pth`) **before** training so LoRA starts from clean IndexTTS-2.5 weights, not the weak 2.72h checkpoint.
 
@@ -92,7 +113,7 @@ Run these commands inside `C:\Users\$\index-tts` on `win-pc`:
 
 ---
 
-## 6. Phase D: Test in WebUI (~5 min)
+## 7. Phase D: Test in WebUI (~5 min)
 
 1. Start WebUI on `win-pc`:
    ```cmd

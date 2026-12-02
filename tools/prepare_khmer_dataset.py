@@ -6,11 +6,14 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 import csv
+import io
 import json
+import os
 from pathlib import Path
 import random
 import re
-from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
+import shutil
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 import wave
 import zipfile
 
@@ -24,6 +27,7 @@ from indextts.utils.km_tn import normalize_khmer_text
 
 OPENSLR42_URL = "https://www.openslr.org/resources/42/km_kh_male.zip"
 _KHMER_CHAR_RE = re.compile(r"[\u1780-\u17ff]")
+_KHMER_INTER_SPACE_RE = re.compile(r"(?<=[\u1780-\u17ff])\s+(?=[\u1780-\u17ff])")
 _SAFE_ID_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
@@ -32,16 +36,27 @@ def has_khmer_text(text: str) -> bool:
     return bool(text and _KHMER_CHAR_RE.search(text))
 
 
+def collapse_khmer_word_spaces(text: str) -> str:
+    """Collapse whitespace inserted between adjacent Khmer characters."""
+    if not text:
+        return ""
+    return _KHMER_INTER_SPACE_RE.sub("", text)
+
+
 def clean_khmer_transcript(
     text: str,
     text_normalizer: Optional[TextNormalizer] = None,
+    collapse_khmer_spaces: bool = False,
 ) -> str:
     """Apply Khmer punctuation cleanup and number/symbol normalization."""
     if not text:
         return ""
     tn = text_normalizer or TextNormalizer()
     cleaned = tn.clean_pattern.sub(lambda m: tn.char_rep_map[m.group()], text)
-    return normalize_khmer_text(cleaned)
+    normalized = normalize_khmer_text(cleaned)
+    if collapse_khmer_spaces:
+        normalized = collapse_khmer_word_spaces(normalized)
+    return normalized
 
 
 def save_mono_pcm16_wav(path: Path, audio: np.ndarray, sample_rate: int) -> None:
@@ -251,34 +266,166 @@ def parse_local_tsv(
     return items
 
 
-def iter_fleurs_km(split: str = "train") -> Iterator[Dict[str, Any]]:
-    """Stream Google FLEURS Khmer (`km_kh`) samples via Hugging Face datasets."""
+def _import_load_dataset() -> Any:
     try:
         from datasets import load_dataset
     except ImportError as exc:
         raise ImportError(
-            "Google FLEURS requires the 'datasets' package. "
+            "Hugging Face datasets requires the 'datasets' package. "
             "Run with: uv run --with datasets python tools/prepare_khmer_dataset.py --dataset fleurs"
         ) from exc
+    return load_dataset
 
-    ds = load_dataset("google/fleurs", "km_kh", split=split)
-    for idx, row in enumerate(ds):
-        audio = row["audio"]
-        yield {
-            "id": str(row.get("id", f"fleurs_{split}_{idx:06d}")),
-            "audio_path": None,
-            "audio_array": np.asarray(audio["array"], dtype=np.float32),
-            "sample_rate": int(audio["sampling_rate"]),
-            "text": row.get("raw_transcription") or row.get("transcription", ""),
-            "speaker": f"fleurs_{row.get('speaker_id', 'unknown')}",
-            "source": "fleurs",
-        }
+
+def _extract_hf_audio(
+    audio_obj: Any,
+) -> Tuple[Optional[np.ndarray], Optional[int], Optional[Path]]:
+    """Extract (audio_array, sample_rate, audio_path) from HF audio payloads."""
+    if audio_obj is None:
+        return None, None, None
+
+    if hasattr(audio_obj, "get_all_samples"):
+        samples = audio_obj.get_all_samples()
+        data = samples.data
+        arr = data.numpy() if hasattr(data, "numpy") else np.asarray(data)
+        return np.asarray(arr, dtype=np.float32), int(samples.sample_rate), None
+
+    if isinstance(audio_obj, dict):
+        if audio_obj.get("array") is not None and audio_obj.get("sampling_rate") is not None:
+            return (
+                np.asarray(audio_obj["array"], dtype=np.float32),
+                int(audio_obj["sampling_rate"]),
+                None,
+            )
+        if audio_obj.get("bytes"):
+            arr, sr = librosa.load(io.BytesIO(audio_obj["bytes"]), sr=None, mono=False)
+            return np.asarray(arr, dtype=np.float32), int(sr), None
+        if audio_obj.get("path"):
+            path = Path(audio_obj["path"])
+            if path.exists():
+                return None, None, path
+    return None, None, None
+
+
+def _parse_splits(split: str) -> Tuple[str, ...]:
+    if split == "all":
+        return ("train", "validation", "test")
+    return tuple(s.strip() for s in split.split(",") if s.strip())
+
+
+def iter_fleurs_km(
+    split: str = "train",
+    revision: str = "refs/convert/parquet",
+) -> Iterator[Dict[str, Any]]:
+    """Stream Google FLEURS Khmer (`km_kh`) samples via Hugging Face datasets."""
+    load_dataset = _import_load_dataset()
+    for split_name in _parse_splits(split):
+        ds = load_dataset("google/fleurs", "km_kh", split=split_name, revision=revision)
+        for idx, row in enumerate(ds):
+            audio_array, sample_rate, audio_path = _extract_hf_audio(row.get("audio"))
+            raw_spk = row.get("speaker_id")
+            if raw_spk is None or str(raw_spk).strip() == "":
+                raw_spk = row.get("gender", "unknown")
+            row_id = row.get("id")
+            utt_id = f"{split_name}_{row_id if row_id is not None else f'{idx:06d}'}"
+            yield {
+                "id": utt_id,
+                "audio_path": audio_path,
+                "audio_array": audio_array,
+                "sample_rate": sample_rate,
+                "text": row.get("raw_transcription") or row.get("transcription", ""),
+                "speaker": f"fleurs_{raw_spk}",
+                "source": "fleurs",
+            }
+
+
+def iter_hf_dataset(
+    repo_id: str,
+    config: Optional[str] = None,
+    split: str = "train",
+    audio_col: str = "audio",
+    text_col: str = "sentence",
+    speaker_col: Optional[str] = None,
+    streaming: bool = False,
+    revision: Optional[str] = None,
+) -> Iterator[Dict[str, Any]]:
+    """Load or stream a generic Hugging Face speech dataset."""
+    load_dataset = _import_load_dataset()
+    source = _SAFE_ID_RE.sub("_", repo_id.split("/")[-1]).strip("_") or "hf"
+    for split_name in _parse_splits(split):
+        kwargs: Dict[str, Any] = {"split": split_name, "streaming": streaming}
+        if revision is not None:
+            kwargs["revision"] = revision
+        ds = load_dataset(repo_id, config, **kwargs) if config else load_dataset(repo_id, **kwargs)
+        for idx, row in enumerate(ds):
+            audio_array, sample_rate, audio_path = _extract_hf_audio(row.get(audio_col))
+            text = str(row.get(text_col) or "")
+            raw_spk = row.get(speaker_col) if speaker_col else None
+            speaker = (
+                f"{source}_{raw_spk}"
+                if raw_spk is not None and str(raw_spk).strip() != ""
+                else source
+            )
+            raw_id = row.get("sentence_id") or row.get("id")
+            utt_id = (
+                str(raw_id)
+                if raw_id is not None and str(raw_id).strip() != ""
+                else f"{split_name}_{idx:06d}"
+            )
+            yield {
+                "id": utt_id,
+                "audio_path": audio_path,
+                "audio_array": audio_array,
+                "sample_rate": sample_rate,
+                "text": text,
+                "speaker": speaker,
+                "source": source,
+            }
 
 
 def _write_jsonl(path: Path, rows: List[Dict[str, Any]]) -> None:
     with open(path, "w", encoding="utf-8") as fout:
         for row in rows:
             fout.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def _split_and_write_manifests(
+    rows: List[Dict[str, Any]],
+    output_dir: Path,
+    val_ratio: float,
+    seed: int,
+    extra_summary: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    rng = random.Random(seed)
+    shuffled = list(rows)
+    rng.shuffle(shuffled)
+
+    if len(shuffled) > 1 and val_ratio > 0:
+        val_count = max(1, int(round(len(shuffled) * val_ratio)))
+        val_count = min(val_count, len(shuffled) - 1)
+    else:
+        val_count = 0
+
+    val_rows = shuffled[:val_count]
+    train_rows = shuffled[val_count:]
+
+    _write_jsonl(output_dir / "train.jsonl", train_rows)
+    _write_jsonl(output_dir / "val.jsonl", val_rows)
+
+    total_seconds = sum(float(row.get("duration", 0.0)) for row in rows)
+    summary: Dict[str, Any] = {
+        "kept": len(rows),
+        "train": len(train_rows),
+        "val": len(val_rows),
+        "total_hours": round(total_seconds / 3600.0, 4),
+    }
+    if extra_summary:
+        summary.update(extra_summary)
+    (output_dir / "summary.json").write_text(
+        json.dumps(summary, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return summary
 
 
 def prepare_dataset(
@@ -291,6 +438,7 @@ def prepare_dataset(
     seed: int = 42,
     trim_db: Optional[float] = 30.0,
     limit: Optional[int] = None,
+    collapse_khmer_spaces: bool = False,
 ) -> Dict[str, Any]:
     """Clean, validate, save WAVs, and write train.jsonl, val.jsonl, and summary.json."""
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -300,6 +448,7 @@ def prepare_dataset(
     text_normalizer = TextNormalizer()
     skipped: Counter[str] = Counter()
     kept: List[Dict[str, Any]] = []
+    seen_ids: Set[str] = set()
 
     for idx, item in enumerate(items):
         if limit is not None and idx >= limit:
@@ -313,7 +462,11 @@ def prepare_dataset(
             skipped["no_khmer"] += 1
             continue
 
-        cleaned_text = clean_khmer_transcript(raw_text, text_normalizer=text_normalizer)
+        cleaned_text = clean_khmer_transcript(
+            raw_text,
+            text_normalizer=text_normalizer,
+            collapse_khmer_spaces=collapse_khmer_spaces,
+        )
         if not cleaned_text or not has_khmer_text(cleaned_text):
             skipped["empty_text"] += 1
             continue
@@ -345,7 +498,13 @@ def prepare_dataset(
 
         source = _SAFE_ID_RE.sub("_", str(item.get("source") or "km"))
         utt_id = _SAFE_ID_RE.sub("_", str(item.get("id") or f"{idx:06d}"))
-        wav_rel = Path("wavs") / f"{source}_{utt_id}.wav"
+        full_id = f"{source}_{utt_id}"
+        if full_id in seen_ids:
+            utt_id = f"{utt_id}_{idx:06d}"
+            full_id = f"{source}_{utt_id}"
+        seen_ids.add(full_id)
+
+        wav_rel = Path("wavs") / f"{full_id}.wav"
         save_mono_pcm16_wav(output_dir / wav_rel, processed, sample_rate)
 
         kept.append(
@@ -362,36 +521,93 @@ def prepare_dataset(
             }
         )
 
-    rng = random.Random(seed)
-    shuffled = list(kept)
-    rng.shuffle(shuffled)
-
-    if len(shuffled) > 1 and val_ratio > 0:
-        val_count = max(1, int(round(len(shuffled) * val_ratio)))
-        val_count = min(val_count, len(shuffled) - 1)
-    else:
-        val_count = 0
-
-    val_rows = shuffled[:val_count]
-    train_rows = shuffled[val_count:]
-
-    _write_jsonl(output_dir / "train.jsonl", train_rows)
-    _write_jsonl(output_dir / "val.jsonl", val_rows)
-
-    total_seconds = sum(row["duration"] for row in kept)
-    summary = {
-        "kept": len(kept),
-        "train": len(train_rows),
-        "val": len(val_rows),
-        "total_hours": round(total_seconds / 3600.0, 4),
-        "sample_rate": sample_rate,
-        "skipped": dict(sorted(skipped.items())),
-    }
-    (output_dir / "summary.json").write_text(
-        json.dumps(summary, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
+    return _split_and_write_manifests(
+        kept,
+        output_dir=output_dir,
+        val_ratio=val_ratio,
+        seed=seed,
+        extra_summary={
+            "sample_rate": sample_rate,
+            "skipped": dict(sorted(skipped.items())),
+        },
     )
-    return summary
+
+
+def merge_datasets(
+    input_dirs: List[Path],
+    output_dir: Path,
+    val_ratio: float = 0.05,
+    seed: int = 42,
+    collapse_khmer_spaces: bool = False,
+) -> Dict[str, Any]:
+    """Merge multiple prepared dataset folders into a single deduplicated dataset."""
+    for src_dir in input_dirs:
+        if not src_dir.exists():
+            raise FileNotFoundError(f"Prepared dataset directory not found: {src_dir}")
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    wavs_dir = output_dir / "wavs"
+    wavs_dir.mkdir(parents=True, exist_ok=True)
+
+    kept: List[Dict[str, Any]] = []
+    seen_ids: Set[str] = set()
+    skipped: Counter[str] = Counter()
+    source_counts: Counter[str] = Counter()
+
+    for src_dir in input_dirs:
+        for manifest_name in ("train.jsonl", "val.jsonl"):
+            manifest_path = src_dir / manifest_name
+            if not manifest_path.exists():
+                continue
+            for line in manifest_path.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                row = json.loads(line)
+                src_wav = Path(row["audio_path"])
+                if not src_wav.is_absolute():
+                    src_wav = src_dir / src_wav
+                if not src_wav.exists():
+                    skipped["missing_audio"] += 1
+                    continue
+
+                source = _SAFE_ID_RE.sub("_", str(row.get("source") or src_dir.name))
+                raw_id = _SAFE_ID_RE.sub("_", str(row.get("id") or ""))
+                merged_id = raw_id if raw_id.startswith(f"{source}_") else f"{source}_{raw_id}"
+                if merged_id in seen_ids:
+                    skipped["duplicate_id"] += 1
+                    continue
+                seen_ids.add(merged_id)
+
+                wav_rel = Path("wavs") / f"{merged_id}.wav"
+                dst_wav = output_dir / wav_rel
+                if dst_wav.exists() or dst_wav.is_symlink():
+                    dst_wav.unlink()
+                try:
+                    os.link(src_wav, dst_wav)
+                except OSError:
+                    shutil.copy2(src_wav, dst_wav)
+
+                new_row = dict(row)
+                new_row["id"] = merged_id
+                new_row["audio_path"] = wav_rel.as_posix()
+                new_row["source"] = source
+                new_row["lang"] = row.get("lang", "km")
+                if collapse_khmer_spaces:
+                    new_row["text"] = collapse_khmer_word_spaces(str(new_row.get("text") or ""))
+                kept.append(new_row)
+                source_counts[source] += 1
+
+    return _split_and_write_manifests(
+        kept,
+        output_dir=output_dir,
+        val_ratio=val_ratio,
+        seed=seed,
+        extra_summary={
+            "sources": dict(sorted(source_counts.items())),
+            "skipped": dict(sorted(skipped.items())),
+        },
+    )
 
 
 def _find_openslr42_index(root: Path) -> Path:
@@ -418,9 +634,52 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--dataset",
-        required=True,
-        choices=["openslr42", "fleurs", "local"],
+        required=False,
+        default=None,
+        choices=["openslr42", "fleurs", "hf", "local"],
         help="Dataset source to prepare.",
+    )
+    parser.add_argument(
+        "--merge",
+        nargs="+",
+        type=Path,
+        default=None,
+        help="Merge two or more prepared dataset directories into --output-dir.",
+    )
+    parser.add_argument(
+        "--hf-repo",
+        default=None,
+        help="Hugging Face dataset repo id for --dataset hf (e.g. sengtha/iany-khmer-voice).",
+    )
+    parser.add_argument(
+        "--hf-config",
+        default=None,
+        help="Optional Hugging Face dataset config name for --dataset hf.",
+    )
+    parser.add_argument(
+        "--audio-col",
+        default="audio",
+        help="Audio column name for --dataset hf (default: audio).",
+    )
+    parser.add_argument(
+        "--text-col",
+        default="sentence",
+        help="Transcript column name for --dataset hf (default: sentence).",
+    )
+    parser.add_argument(
+        "--speaker-col",
+        default=None,
+        help="Optional speaker column name for --dataset hf.",
+    )
+    parser.add_argument(
+        "--streaming",
+        action="store_true",
+        help="Stream Hugging Face dataset rows instead of downloading the full repo.",
+    )
+    parser.add_argument(
+        "--revision",
+        default=None,
+        help="Optional Hugging Face dataset git revision or branch.",
     )
     parser.add_argument(
         "--input-dir",
@@ -449,7 +708,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--split",
         default="train",
-        help="Dataset split for --dataset fleurs (default: train).",
+        help="Dataset split for --dataset fleurs or --dataset hf (use 'all' for train+validation+test).",
     )
     parser.add_argument("--sample-rate", type=int, default=22050)
     parser.add_argument("--min-duration", type=float, default=1.0)
@@ -462,11 +721,32 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional max number of raw items to process (for quick test runs).",
     )
+    parser.add_argument(
+        "--collapse-khmer-spaces",
+        action="store_true",
+        help="Collapse spaces inserted between adjacent Khmer characters.",
+    )
     return parser
 
 
 def main(argv: Optional[List[str]] = None) -> Dict[str, Any]:
     args = build_parser().parse_args(argv)
+
+    if args.merge and args.dataset:
+        raise ValueError("Use either --merge or --dataset, not both.")
+    if not args.merge and not args.dataset:
+        raise ValueError("Provide either --dataset or --merge.")
+
+    if args.merge:
+        summary = merge_datasets(
+            input_dirs=args.merge,
+            output_dir=args.output_dir,
+            val_ratio=args.val_ratio,
+            seed=args.seed,
+            collapse_khmer_spaces=args.collapse_khmer_spaces,
+        )
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        return summary
 
     if args.dataset == "openslr42":
         root = args.input_dir if args.input_dir is not None else download_openslr42(args.cache_dir)
@@ -480,8 +760,24 @@ def main(argv: Optional[List[str]] = None) -> Dict[str, Any]:
         if (clips_dir / "clips").is_dir():
             clips_dir = clips_dir / "clips"
         items = parse_local_tsv(tsv_path, clips_dir)
+    elif args.dataset == "hf":
+        if not args.hf_repo:
+            raise ValueError("--dataset hf requires --hf-repo")
+        items = iter_hf_dataset(
+            repo_id=args.hf_repo,
+            config=args.hf_config,
+            split=args.split,
+            audio_col=args.audio_col,
+            text_col=args.text_col,
+            speaker_col=args.speaker_col,
+            streaming=args.streaming,
+            revision=args.revision,
+        )
     else:
-        items = iter_fleurs_km(split=args.split)
+        items = iter_fleurs_km(
+            split=args.split,
+            revision=args.revision or "refs/convert/parquet",
+        )
 
     summary = prepare_dataset(
         items=items,
@@ -492,6 +788,7 @@ def main(argv: Optional[List[str]] = None) -> Dict[str, Any]:
         val_ratio=args.val_ratio,
         seed=args.seed,
         limit=args.limit,
+        collapse_khmer_spaces=args.collapse_khmer_spaces,
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return summary

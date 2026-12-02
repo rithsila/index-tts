@@ -2,12 +2,17 @@
 
 import json
 from pathlib import Path
+import sys
+import types
 import wave
 
 import numpy as np
 
 from tools.prepare_khmer_dataset import (
     clean_khmer_transcript,
+    iter_fleurs_km,
+    iter_hf_dataset,
+    merge_datasets,
     parse_local_tsv,
     parse_openslr42_index,
     prepare_dataset,
@@ -120,3 +125,136 @@ def test_parse_local_common_voice_tsv(tmp_path: Path):
     assert items[0]["audio_path"] == clip_path
     assert items[0]["text"] == "ជម្រាបសួរ។"
     assert items[0]["speaker"] == "spk_abc"
+
+
+def test_collapse_khmer_word_spaces():
+    assert clean_khmer_transcript("ថ្ងៃ នេះ ២០២៦។") == "ថ្ងៃ នេះ ពីរពាន់ម្ភៃប្រាំមួយ."
+    assert (
+        clean_khmer_transcript("ថ្ងៃ នេះ ២០២៦។", collapse_khmer_spaces=True)
+        == "ថ្ងៃនេះពីរពាន់ម្ភៃប្រាំមួយ."
+    )
+
+
+def test_iter_fleurs_km_all_splits_and_parquet_revision(monkeypatch):
+    calls = []
+
+    def fake_load_dataset(*args, **kwargs):
+        calls.append((args, kwargs))
+        split_name = kwargs["split"]
+        return [
+            {
+                "id": 10 if split_name == "train" else 20,
+                "audio": {"array": _sine_wave(1.5, sr=16000), "sampling_rate": 16000},
+                "raw_transcription": f"សួស្តី {split_name}",
+                "gender": 1 if split_name == "train" else 0,
+            }
+        ]
+
+    fake_datasets = types.SimpleNamespace(load_dataset=fake_load_dataset)
+    monkeypatch.setitem(sys.modules, "datasets", fake_datasets)
+
+    items = list(iter_fleurs_km(split="all"))
+    assert len(items) == 3
+    assert [c[1]["split"] for c in calls] == ["train", "validation", "test"]
+    assert all(c[0] == ("google/fleurs", "km_kh") for c in calls)
+    assert all(c[1]["revision"] == "refs/convert/parquet" for c in calls)
+    assert [it["id"] for it in items] == ["train_10", "validation_20", "test_20"]
+    assert items[0]["speaker"] == "fleurs_1"
+    assert items[0]["source"] == "fleurs"
+
+
+def test_iter_hf_dataset_generic_and_streaming(monkeypatch, tmp_path: Path):
+    calls = []
+
+    def fake_load_dataset(*args, **kwargs):
+        calls.append((args, kwargs))
+        return [
+            {
+                "sentence_id": "utt1",
+                "sentence": "សួស្តីកម្ពុជា។",
+                "speaker": "spk1",
+                "audio": {"array": _sine_wave(2.0, sr=16000), "sampling_rate": 16000},
+            },
+            {
+                "sentence_id": "utt2",
+                "sentence": "អរគុណច្រើន។",
+                "speaker": "spk2",
+                "audio": {"array": _sine_wave(2.0, sr=16000), "sampling_rate": 16000},
+            },
+            {
+                "sentence_id": "utt3",
+                "sentence": "លាហើយ។",
+                "speaker": "spk3",
+                "audio": {"array": _sine_wave(2.0, sr=16000), "sampling_rate": 16000},
+            },
+        ]
+
+    fake_datasets = types.SimpleNamespace(load_dataset=fake_load_dataset)
+    monkeypatch.setitem(sys.modules, "datasets", fake_datasets)
+
+    items = iter_hf_dataset(
+        repo_id="sengtha/iany-khmer-voice",
+        text_col="sentence",
+        speaker_col="speaker",
+        streaming=True,
+    )
+    out_dir = tmp_path / "hf_out"
+    summary = prepare_dataset(items, out_dir, val_ratio=0.5, limit=2)
+
+    assert len(calls) == 1
+    assert calls[0][0] == ("sengtha/iany-khmer-voice",)
+    assert calls[0][1]["streaming"] is True
+    assert summary["kept"] == 2
+    assert (out_dir / "wavs" / "iany-khmer-voice_utt1.wav").exists()
+
+
+def test_merge_datasets_combines_dedups_and_rebuilds_manifests(tmp_path: Path):
+    ds1 = tmp_path / "ds1"
+    ds2 = tmp_path / "ds2"
+    (ds1 / "wavs").mkdir(parents=True)
+    (ds2 / "wavs").mkdir(parents=True)
+
+    save_mono_pcm16_wav(ds1 / "wavs" / "openslr42_100.wav", _sine_wave(2.0, sr=22050), 22050)
+    save_mono_pcm16_wav(ds2 / "wavs" / "fleurs_100.wav", _sine_wave(2.0, sr=22050), 22050)
+
+    row1 = {
+        "id": "100",
+        "audio_path": "wavs/openslr42_100.wav",
+        "text": "សួស្តី",
+        "duration": 2.0,
+        "speaker": "openslr42_0001",
+        "source": "openslr42",
+        "lang": "km",
+    }
+    row2 = {
+        "id": "100",
+        "audio_path": "wavs/fleurs_100.wav",
+        "text": "អរគុណ",
+        "duration": 2.0,
+        "speaker": "fleurs_0",
+        "source": "fleurs",
+        "lang": "km",
+    }
+
+    (ds1 / "train.jsonl").write_text(json.dumps(row1, ensure_ascii=False) + "\n", encoding="utf-8")
+    (ds1 / "val.jsonl").write_text(json.dumps(row1, ensure_ascii=False) + "\n", encoding="utf-8")
+    (ds2 / "train.jsonl").write_text(json.dumps(row2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    merged_dir = tmp_path / "merged"
+    summary = merge_datasets([ds1, ds2], merged_dir, val_ratio=0.5, seed=42)
+
+    assert summary["kept"] == 2
+    assert summary["train"] == 1
+    assert summary["val"] == 1
+    assert summary["sources"] == {"fleurs": 1, "openslr42": 1}
+    assert summary["skipped"] == {"duplicate_id": 1}
+
+    all_rows = [
+        json.loads(line)
+        for name in ("train.jsonl", "val.jsonl")
+        for line in (merged_dir / name).read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert sorted(r["id"] for r in all_rows) == ["fleurs_100", "openslr42_100"]
+    for row in all_rows:
+        assert (merged_dir / row["audio_path"]).exists()
