@@ -52,7 +52,20 @@ uv run python tools/finetune_khmer_gpt.py extract \
 ---
 
 ## Step 6: Fine-Tune Khmer GPT Weights
-Run fine-tuning (use `--bf16` on RTX 30xx/40xx/L4/A100 GPUs):
+
+### Option A: Train on Your Own 12 GB GPU (RTX 3060, LoRA)
+Use `--lora` so training fits comfortably in 12 GB VRAM (~5–8 GB used). `gpt_best.pth` is automatically merged and ready for `webui.py`:
+```bash
+uv run python tools/finetune_khmer_gpt.py train \
+  --features-dir outputs/khmer_features \
+  --output-dir outputs/khmer_gpt_ckpt \
+  --model-dir checkpoints_25 \
+  --lora --lora-r 16 --lora-alpha 32 \
+  --epochs 20 --batch-size 2 --grad-accum 16 --lr 1e-4 --bf16
+```
+
+### Option B: Full Fine-Tune on 16–24 GB+ Cloud GPU
+Run full fine-tuning (use `--bf16` on RTX 30xx/40xx/L4/A100 GPUs):
 ```bash
 uv run python tools/finetune_khmer_gpt.py train \
   --features-dir outputs/khmer_features \

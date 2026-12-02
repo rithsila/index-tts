@@ -8,16 +8,18 @@ import contextlib
 import json
 import math
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import librosa
 from omegaconf import OmegaConf
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 import torchaudio
 from tqdm import tqdm
 from transformers import SeamlessM4TFeatureExtractor, Wav2Vec2BertModel
+from transformers.pytorch_utils import Conv1D
 
 from indextts.codec.models import EnhancedCodec
 from indextts.gpt.model_v2 import UnifiedVoice
@@ -178,6 +180,113 @@ def compute_gpt_training_loss(
     }
 
 
+class LoRAConv1D(nn.Module):
+    """Low-rank adapter wrapping a frozen HuggingFace GPT-2 Conv1D layer."""
+
+    def __init__(self, base: Conv1D, r: int = 16, alpha: float = 32.0, dropout: float = 0.05):
+        super().__init__()
+        self.base = base
+        for param in self.base.parameters():
+            param.requires_grad = False
+
+        in_features, out_features = base.weight.shape
+        self.r = r
+        self.scaling = float(alpha) / float(r)
+        self.dropout = nn.Dropout(dropout) if dropout > 0 else nn.Identity()
+        self.lora_A = nn.Parameter(
+            torch.empty(r, in_features, dtype=base.weight.dtype, device=base.weight.device)
+        )
+        self.lora_B = nn.Parameter(
+            torch.zeros(out_features, r, dtype=base.weight.dtype, device=base.weight.device)
+        )
+        nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        base_out = self.base(x)
+        delta = F.linear(F.linear(self.dropout(x), self.lora_A), self.lora_B) * self.scaling
+        return base_out + delta
+
+    def merged_weight(self) -> torch.Tensor:
+        delta_t = (self.lora_B.data @ self.lora_A.data).t() * self.scaling
+        return (self.base.weight.data + delta_t).to(self.base.weight.dtype)
+
+
+def _replace_conv1d_with_lora(
+    module: nn.Module,
+    r: int,
+    alpha: float,
+    dropout: float,
+    target_modules: Tuple[str, ...],
+) -> int:
+    replaced = 0
+    for child_name, child in list(module.named_children()):
+        if isinstance(child, Conv1D) and child_name in target_modules:
+            setattr(module, child_name, LoRAConv1D(child, r=r, alpha=alpha, dropout=dropout))
+            replaced += 1
+        elif not isinstance(child, LoRAConv1D):
+            replaced += _replace_conv1d_with_lora(child, r, alpha, dropout, target_modules)
+    return replaced
+
+
+def apply_lora_to_gpt(
+    gpt: UnifiedVoice,
+    r: int = 16,
+    alpha: float = 32.0,
+    dropout: float = 0.05,
+    target_modules: Tuple[str, ...] = ("c_attn", "c_proj", "c_fc"),
+    train_embeddings: bool = True,
+) -> Dict[str, int]:
+    """Freeze base GPT weights and attach trainable LoRA adapters + key embeddings."""
+    for param in gpt.parameters():
+        param.requires_grad = False
+
+    replaced = _replace_conv1d_with_lora(gpt.gpt, r, alpha, dropout, target_modules)
+
+    if train_embeddings:
+        for attr in ("lang_embedding", "text_embedding", "mel_head", "final_norm"):
+            mod = getattr(gpt, attr, None)
+            if mod is not None:
+                for param in mod.parameters():
+                    param.requires_grad = True
+
+    trainable_params = sum(p.numel() for p in gpt.parameters() if p.requires_grad)
+    total_params = sum(p.numel() for p in gpt.parameters())
+    return {
+        "replaced_layers": replaced,
+        "trainable_params": trainable_params,
+        "total_params": total_params,
+    }
+
+
+def get_merged_gpt_state_dict(gpt: UnifiedVoice) -> Dict[str, torch.Tensor]:
+    """Return a clean UnifiedVoice state dict with any LoRA adapters merged in."""
+    lora_modules = {
+        name: mod for name, mod in gpt.named_modules() if isinstance(mod, LoRAConv1D)
+    }
+    raw_sd = gpt.state_dict()
+    if not lora_modules:
+        return {k: v.detach().cpu() for k, v in raw_sd.items()}
+
+    merged_sd: Dict[str, torch.Tensor] = {}
+    for key, val in raw_sd.items():
+        handled = False
+        for prefix, mod in lora_modules.items():
+            if key == f"{prefix}.base.weight":
+                merged_sd[f"{prefix}.weight"] = mod.merged_weight().detach().cpu()
+                handled = True
+                break
+            if key == f"{prefix}.base.bias":
+                merged_sd[f"{prefix}.bias"] = val.detach().cpu()
+                handled = True
+                break
+            if key.startswith(prefix + "."):
+                handled = True
+                break
+        if not handled:
+            merged_sd[key] = val.detach().cpu()
+    return merged_sd
+
+
 def save_gpt_checkpoint(
     gpt: UnifiedVoice,
     save_path: Path,
@@ -186,7 +295,7 @@ def save_gpt_checkpoint(
     """Save UnifiedVoice weights in IndexTTS load_checkpoint-compatible format."""
     save_path = Path(save_path)
     save_path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save({"model": gpt.state_dict(), "meta": meta or {}}, save_path)
+    torch.save({"model": get_merged_gpt_state_dict(gpt), "meta": meta or {}}, save_path)
 
 
 def _select_device(requested: Optional[str]) -> str:
@@ -365,6 +474,19 @@ def run_train(args: argparse.Namespace) -> None:
         load_checkpoint(gpt, str(gpt_ckpt))
         print(f">> Loaded base GPT checkpoint: {gpt_ckpt}")
     gpt = gpt.to(device)
+    if args.lora:
+        lora_stats = apply_lora_to_gpt(
+            gpt,
+            r=args.lora_r,
+            alpha=args.lora_alpha,
+            dropout=args.lora_dropout,
+        )
+        pct = 100.0 * lora_stats["trainable_params"] / max(1, lora_stats["total_params"])
+        print(
+            f">> LoRA enabled: {lora_stats['replaced_layers']} Conv1D layers wrapped, "
+            f"{lora_stats['trainable_params']:,} / {lora_stats['total_params']:,} "
+            f"trainable params ({pct:.2f}%)"
+        )
     gpt.train()
 
     train_ds = KhmerFeatureDataset(features_dir / "train_index.jsonl")
@@ -391,8 +513,9 @@ def run_train(args: argparse.Namespace) -> None:
         else None
     )
 
+    trainable_params = [p for p in gpt.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(
-        gpt.parameters(), lr=args.lr, betas=(0.9, 0.96), weight_decay=args.weight_decay
+        trainable_params, lr=args.lr, betas=(0.9, 0.96), weight_decay=args.weight_decay
     )
     total_steps = max(1, (len(train_loader) * args.epochs) // max(1, args.grad_accum))
 
@@ -427,7 +550,7 @@ def run_train(args: argparse.Namespace) -> None:
             running_loss += float(losses["loss"].item())
 
             if step_idx % args.grad_accum == 0 or step_idx == len(train_loader):
-                torch.nn.utils.clip_grad_norm_(gpt.parameters(), 1.0)
+                torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
                 optimizer.step()
                 scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
@@ -488,6 +611,10 @@ def build_parser() -> argparse.ArgumentParser:
     trn.add_argument("--warmup-steps", type=int, default=100)
     trn.add_argument("--text-loss-weight", type=float, default=0.01)
     trn.add_argument("--num-workers", type=int, default=2)
+    trn.add_argument("--lora", action="store_true")
+    trn.add_argument("--lora-r", type=int, default=16)
+    trn.add_argument("--lora-alpha", type=float, default=32.0)
+    trn.add_argument("--lora-dropout", type=float, default=0.05)
     trn.add_argument("--bf16", action="store_true")
     trn.add_argument("--device", type=str, default=None)
 
