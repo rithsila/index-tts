@@ -156,8 +156,11 @@ def test_iter_fleurs_km_all_splits_and_parquet_revision(monkeypatch):
     items = list(iter_fleurs_km(split="all"))
     assert len(items) == 3
     assert [c[1]["split"] for c in calls] == ["train", "validation", "test"]
-    assert all(c[0] == ("google/fleurs", "km_kh") for c in calls)
-    assert all(c[1]["revision"] == "refs/convert/parquet" for c in calls)
+    assert all(c[0] == ("parquet",) for c in calls)
+    for split_name, call in zip(("train", "validation", "test"), calls):
+        assert call[1]["data_files"] == {
+            split_name: f"hf://datasets/google/fleurs@refs/convert/parquet/km_kh/{split_name}/*.parquet"
+        }
     assert [it["id"] for it in items] == ["train_10", "validation_20", "test_20"]
     assert items[0]["speaker"] == "fleurs_1"
     assert items[0]["source"] == "fleurs"

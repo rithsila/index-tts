@@ -313,6 +313,18 @@ def _parse_splits(split: str) -> Tuple[str, ...]:
     return tuple(s.strip() for s in split.split(",") if s.strip())
 
 
+def _disable_hf_audio_decode(ds: Any, audio_col: str) -> Any:
+    """Disable datasets>=4.0 torchcodec decoding so audio bytes decode via librosa."""
+    if not hasattr(ds, "cast_column"):
+        return ds
+    try:
+        from datasets import Audio
+
+        return ds.cast_column(audio_col, Audio(decode=False))
+    except Exception:
+        return ds
+
+
 def iter_fleurs_km(
     split: str = "train",
     revision: str = "refs/convert/parquet",
@@ -320,7 +332,11 @@ def iter_fleurs_km(
     """Stream Google FLEURS Khmer (`km_kh`) samples via Hugging Face datasets."""
     load_dataset = _import_load_dataset()
     for split_name in _parse_splits(split):
-        ds = load_dataset("google/fleurs", "km_kh", split=split_name, revision=revision)
+        data_files = {
+            split_name: f"hf://datasets/google/fleurs@{revision}/km_kh/{split_name}/*.parquet"
+        }
+        ds = load_dataset("parquet", data_files=data_files, split=split_name)
+        ds = _disable_hf_audio_decode(ds, "audio")
         for idx, row in enumerate(ds):
             audio_array, sample_rate, audio_path = _extract_hf_audio(row.get("audio"))
             raw_spk = row.get("speaker_id")
@@ -357,6 +373,7 @@ def iter_hf_dataset(
         if revision is not None:
             kwargs["revision"] = revision
         ds = load_dataset(repo_id, config, **kwargs) if config else load_dataset(repo_id, **kwargs)
+        ds = _disable_hf_audio_decode(ds, audio_col)
         for idx, row in enumerate(ds):
             audio_array, sample_rate, audio_path = _extract_hf_audio(row.get(audio_col))
             text = str(row.get(text_col) or "")
