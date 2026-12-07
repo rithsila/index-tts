@@ -77,7 +77,8 @@ def apply_pronunciation_annotations(text: str) -> str:
 class IndexTTS2:
     def __init__(
             self, cfg_path="checkpoints/config.yaml", model_dir="checkpoints", use_bf16=False, device=None,
-            use_cuda_kernel=None,use_deepspeed=False, use_accel=False, use_torch_compile=False, use_qwen_emo=False
+            use_cuda_kernel=None,use_deepspeed=False, use_accel=False, use_torch_compile=False, use_qwen_emo=False,
+            gpt_checkpoint=None
     ):
         """
         Args:
@@ -138,7 +139,7 @@ class IndexTTS2:
             print(">> QwenEmotion not loaded (use_qwen_emo=False)")
 
         self.gpt = UnifiedVoice(**self.cfg.gpt, use_accel=self.use_accel, spk_cond_mode="campplus")
-        self.gpt_path = os.path.join(self.model_dir, self.cfg.gpt_checkpoint)
+        self.gpt_path = gpt_checkpoint if gpt_checkpoint is not None else os.path.join(self.model_dir, self.cfg.gpt_checkpoint)
         load_checkpoint(self.gpt, self.gpt_path)
         self.gpt = self.gpt.to(self.device)
         if self.use_bf16:
@@ -696,6 +697,9 @@ class IndexTTS2:
         self._set_gr_progress(0.1, "text processing...")
         lang_prefix = f'<|{lang.lower()}|> '
 
+        if text_normalization and lang.lower() == 'km':
+            text = normalize_khmer_text(text)
+
         text = self.text_process.clean_pattern.sub(lambda x: self.text_process.char_rep_map[x.group()], text)
 
         if text_normalization:
@@ -703,8 +707,6 @@ class IndexTTS2:
                 text = self.text_process.normalize(text)
             elif lang.lower() in ['ja', 'es']:
                 text = nemo_text_normalize(text, lang.lower())
-            elif lang.lower() == 'km':
-                text = normalize_khmer_text(text)
             print(f'text after normalization: {text}')
 
         if lang.lower() in ['ja', 'zh', 'zhen', 'en']:

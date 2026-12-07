@@ -6,6 +6,7 @@ from pathlib import Path
 from indextts.infer_v2_5 import IndexTTS2
 from indextts.utils.front import TextNormalizer
 from indextts.utils.km_tn import (
+    collapse_khmer_word_spaces,
     decimal_to_khmer,
     khmer_digits_to_ascii,
     normalize_khmer_text,
@@ -100,3 +101,15 @@ def test_webui_lang_dropdown_includes_km():
 
     assert choices is not None
     assert "KM" in choices
+
+
+def test_khmer_time_survives_normalize_before_clean_pattern():
+    tn = TextNormalizer()
+    normalized = normalize_khmer_text("ម៉ោង 08:30។ 14:00៕")
+    cleaned = tn.clean_pattern.sub(lambda m: tn.char_rep_map[m.group()], normalized)
+    assert cleaned == "ម៉ោង ប្រាំបីម៉ោងសាមសិបនាទី. ដប់បួនម៉ោង."
+
+
+def test_khmer_nbsp_and_collapse_word_spaces():
+    assert normalize_khmer_text("សួស្តី\u00a0២០២៦") == "សួស្តី ពីរពាន់ម្ភៃប្រាំមួយ"
+    assert collapse_khmer_word_spaces("សួ ស្តី កម្ពុ ជា") == "សួស្តីកម្ពុជា"

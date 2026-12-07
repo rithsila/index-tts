@@ -47,6 +47,7 @@ KHMER_MONTHS: Dict[int, str] = {
 }
 
 _PROTECTED_PATTERN = re.compile(r"<\|[^|\n]+\|>|<[^|>\n]+\|[^>\n]+>")
+_KHMER_INTER_SPACE_RE = re.compile(r"(?<=[\u1780-\u17ff])\s+(?=[\u1780-\u17ff])")
 _DATE_YMD_PATTERN = re.compile(r"(?<!\d)(\d{4})-(\d{1,2})-(\d{1,2})(?!\d)")
 _DATE_DMY_PATTERN = re.compile(r"(?<!\d)(\d{1,2})[/-](\d{1,2})[/-](\d{4})(?!\d)")
 _TIME_PATTERN = re.compile(r"(?<!\d)(\d{1,2}):(\d{2})(?!\d)")
@@ -154,13 +155,20 @@ def _format_khmer_date(day: int, month: int, year: int) -> str:
     )
 
 
+def collapse_khmer_word_spaces(text: str) -> str:
+    """Collapse whitespace inserted between adjacent Khmer characters."""
+    if not text:
+        return ""
+    return _KHMER_INTER_SPACE_RE.sub("", text)
+
+
 def normalize_khmer_text(text: str) -> str:
     """Normalize Khmer text: clean invisible chars and expand numbers, dates, times, and symbols."""
     if not text:
         return text
 
     text, placeholders = _protect_special_tags(text)
-    text = text.replace("\u200b", "").replace("\ufeff", "")
+    text = text.replace("\u200b", "").replace("\ufeff", "").replace("\u00a0", " ")
     text = re.sub(r"\s+ៗ", "ៗ", text)
     text = khmer_digits_to_ascii(text)
 

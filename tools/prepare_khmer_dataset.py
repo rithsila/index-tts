@@ -23,24 +23,16 @@ import requests
 from tqdm import tqdm
 
 from indextts.utils.front import TextNormalizer
-from indextts.utils.km_tn import normalize_khmer_text
+from indextts.utils.km_tn import collapse_khmer_word_spaces, normalize_khmer_text
 
 OPENSLR42_URL = "https://www.openslr.org/resources/42/km_kh_male.zip"
 _KHMER_CHAR_RE = re.compile(r"[\u1780-\u17ff]")
-_KHMER_INTER_SPACE_RE = re.compile(r"(?<=[\u1780-\u17ff])\s+(?=[\u1780-\u17ff])")
 _SAFE_ID_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
 def has_khmer_text(text: str) -> bool:
     """Return True if text contains at least one Khmer Unicode character."""
     return bool(text and _KHMER_CHAR_RE.search(text))
-
-
-def collapse_khmer_word_spaces(text: str) -> str:
-    """Collapse whitespace inserted between adjacent Khmer characters."""
-    if not text:
-        return ""
-    return _KHMER_INTER_SPACE_RE.sub("", text)
 
 
 def clean_khmer_transcript(
@@ -52,11 +44,11 @@ def clean_khmer_transcript(
     if not text:
         return ""
     tn = text_normalizer or TextNormalizer()
-    cleaned = tn.clean_pattern.sub(lambda m: tn.char_rep_map[m.group()], text)
-    normalized = normalize_khmer_text(cleaned)
+    normalized = normalize_khmer_text(text)
+    cleaned = tn.clean_pattern.sub(lambda m: tn.char_rep_map[m.group()], normalized)
     if collapse_khmer_spaces:
-        normalized = collapse_khmer_word_spaces(normalized)
-    return normalized
+        cleaned = collapse_khmer_word_spaces(cleaned)
+    return cleaned
 
 
 def save_mono_pcm16_wav(path: Path, audio: np.ndarray, sample_rate: int) -> None:
