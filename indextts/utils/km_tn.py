@@ -50,7 +50,7 @@ _PROTECTED_PATTERN = re.compile(r"<\|[^|\n]+\|>|<[^|>\n]+\|[^>\n]+>")
 _KHMER_INTER_SPACE_RE = re.compile(r"(?<=[\u1780-\u17ff])\s+(?=[\u1780-\u17ff])")
 _DATE_YMD_PATTERN = re.compile(r"(?<!\d)(\d{4})-(\d{1,2})-(\d{1,2})(?!\d)")
 _DATE_DMY_PATTERN = re.compile(r"(?<!\d)(\d{1,2})[/-](\d{1,2})[/-](\d{4})(?!\d)")
-_TIME_PATTERN = re.compile(r"(?<!\d)(\d{1,2}):(\d{2})(?!\d)")
+_TIME_PATTERN = re.compile(r"(ម៉ោង\s*)?(?<!\d)(\d{1,2}):(\d{2})(?!\d)")
 
 _NUM_CORE = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
 _PERCENT_PATTERN = re.compile(rf"(?<![A-Za-z0-9])(-?{_NUM_CORE})%")
@@ -185,11 +185,14 @@ def normalize_khmer_text(text: str) -> str:
         return match.group(0)
 
     def _replace_time(match: re.Match) -> str:
-        hour, minute = int(match.group(1)), int(match.group(2))
+        hour, minute = int(match.group(2)), int(match.group(3))
         if 0 <= hour <= 23 and 0 <= minute <= 59:
+            hour_words = number_to_khmer(hour)
             if minute == 0:
-                return f"{number_to_khmer(hour)}ម៉ោង"
-            return f"{number_to_khmer(hour)}ម៉ោង{number_to_khmer(minute)}នាទី"
+                return f"ម៉ោង{hour_words}"
+            if minute == 30:
+                return f"ម៉ោង{hour_words}កន្លះ"
+            return f"ម៉ោង{hour_words}{number_to_khmer(minute)}នាទី"
         return match.group(0)
 
     text = _DATE_YMD_PATTERN.sub(_replace_ymd, text)

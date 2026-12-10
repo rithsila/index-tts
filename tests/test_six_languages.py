@@ -55,7 +55,7 @@ def test_dry_run_all_six_languages():
     assert all(r["status"] == "ok" for r in results)
     assert all(str(r["normalized_text"]).strip() for r in results)
     km_result = next(r for r in results if r["lang"] == "km")
-    assert "ប្រាំបីម៉ោងសាមសិបនាទី" in str(km_result["normalized_text"])
+    assert "នៅម៉ោងប្រាំបីកន្លះ" in str(km_result["normalized_text"])
 
 
 def test_cli_dry_run_subset_and_parse_langs():

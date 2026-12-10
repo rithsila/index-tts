@@ -62,8 +62,10 @@ def test_khmer_decimals_percentages_and_currencies():
 def test_khmer_dates_times_whitespace_and_tag_preservation():
     assert normalize_khmer_text("01/12/2026") == "ថ្ងៃទីមួយ ខែធ្នូ ឆ្នាំពីរពាន់ម្ភៃប្រាំមួយ"
     assert normalize_khmer_text("២០២៦-១២-០១") == "ថ្ងៃទីមួយ ខែធ្នូ ឆ្នាំពីរពាន់ម្ភៃប្រាំមួយ"
-    assert normalize_khmer_text("08:30") == "ប្រាំបីម៉ោងសាមសិបនាទី"
-    assert normalize_khmer_text("14:00") == "ដប់បួនម៉ោង"
+    assert normalize_khmer_text("08:30") == "ម៉ោងប្រាំបីកន្លះ"
+    assert normalize_khmer_text("នៅម៉ោង 08:30") == "នៅម៉ោងប្រាំបីកន្លះ"
+    assert normalize_khmer_text("10:23") == "ម៉ោងដប់ម្ភៃបីនាទី"
+    assert normalize_khmer_text("14:00") == "ម៉ោងដប់បួន"
     assert normalize_khmer_text("សួស្តី\u200bឆាប់ ៗ") == "សួស្តីឆាប់ៗ"
     assert (
         normalize_khmer_text("<|km|> សួស្តី 2026 <test|abc2>")
@@ -107,7 +109,7 @@ def test_khmer_time_survives_normalize_before_clean_pattern():
     tn = TextNormalizer()
     normalized = normalize_khmer_text("ម៉ោង 08:30។ 14:00៕")
     cleaned = tn.clean_pattern.sub(lambda m: tn.char_rep_map[m.group()], normalized)
-    assert cleaned == "ម៉ោង ប្រាំបីម៉ោងសាមសិបនាទី. ដប់បួនម៉ោង."
+    assert cleaned == "ម៉ោងប្រាំបីកន្លះ. ម៉ោងដប់បួន."
 
 
 def test_khmer_nbsp_and_collapse_word_spaces():
