@@ -27,12 +27,29 @@ from indextts.utils.km_tn import collapse_khmer_word_spaces, normalize_khmer_tex
 
 OPENSLR42_URL = "https://www.openslr.org/resources/42/km_kh_male.zip"
 _KHMER_CHAR_RE = re.compile(r"[\u1780-\u17ff]")
+_ZH_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+_EN_CHAR_RE = re.compile(r"[A-Za-z]")
 _SAFE_ID_RE = re.compile(r"[^A-Za-z0-9._-]+")
+SUPPORTED_LANGS: Tuple[str, ...] = ("km", "zh", "en", "ja", "ar", "es")
 
 
 def has_khmer_text(text: str) -> bool:
     """Return True if text contains at least one Khmer Unicode character."""
     return bool(text and _KHMER_CHAR_RE.search(text))
+
+
+def validate_transcript_script(text: str, lang: str = "km") -> Optional[str]:
+    """Return None when transcript matches expected language script, else a skip reason."""
+    if not text or not text.strip():
+        return "empty_text"
+    code = lang.lower().strip()
+    if code == "km":
+        return None if has_khmer_text(text) else "no_khmer"
+    if code == "zh":
+        return None if _ZH_CHAR_RE.search(text) else "wrong_script"
+    if code == "en":
+        return None if _EN_CHAR_RE.search(text) else "wrong_script"
+    return None
 
 
 def clean_khmer_transcript(
@@ -49,6 +66,33 @@ def clean_khmer_transcript(
     if collapse_khmer_spaces:
         cleaned = collapse_khmer_word_spaces(cleaned)
     return cleaned
+
+
+def clean_transcript(
+    text: str,
+    lang: str = "km",
+    text_normalizer: Optional[TextNormalizer] = None,
+    collapse_khmer_spaces: bool = False,
+) -> str:
+    """Normalize and clean a transcript using the same pipeline as IndexTTS2 inference."""
+    if not text:
+        return ""
+    code = lang.lower().strip()
+    if code == "km":
+        return clean_khmer_transcript(
+            text,
+            text_normalizer=text_normalizer,
+            collapse_khmer_spaces=collapse_khmer_spaces,
+        )
+    tn = text_normalizer or TextNormalizer()
+    cleaned = tn.clean_pattern.sub(lambda m: tn.char_rep_map[m.group()], text)
+    if code in ("zh", "zhen", "en"):
+        if tn.zh_normalizer is not None and tn.en_normalizer is not None:
+            cleaned = tn.normalize(cleaned)
+        cleaned = cleaned.lower()
+    elif code == "es":
+        cleaned = cleaned.upper()
+    return re.sub(r"\s+", " ", cleaned).strip()
 
 
 def save_mono_pcm16_wav(path: Path, audio: np.ndarray, sample_rate: int) -> None:
@@ -80,11 +124,17 @@ def process_audio_array(
     max_duration: float = 15.0,
     trim_db: Optional[float] = 30.0,
     target_peak: float = 0.9,
+    max_clip_ratio: Optional[float] = 0.01,
 ) -> Tuple[Optional[np.ndarray], float, Optional[str]]:
-    """Resample, trim silence, validate duration/energy, and peak-normalize audio."""
+    """Resample, trim silence, validate clipping/duration/energy, and peak-normalize audio."""
     mono = _to_mono(audio)
     if mono.size == 0:
         return None, 0.0, "too_short"
+
+    if max_clip_ratio is not None and max_clip_ratio > 0:
+        clip_ratio = float(np.mean(np.abs(mono) >= 0.999))
+        if clip_ratio > max_clip_ratio:
+            return None, float(len(mono)) / float(orig_sr), "clipped"
 
     if int(orig_sr) != int(target_sr):
         mono = librosa.resample(mono, orig_sr=int(orig_sr), target_sr=int(target_sr))
@@ -347,6 +397,21 @@ def iter_fleurs_km(
             }
 
 
+def _get_nested(row: Dict[str, Any], path: Optional[str]) -> Any:
+    """Resolve plain keys ('sentence') or dotted nested keys ('json.text')."""
+    if not path:
+        return None
+    if path in row:
+        return row[path]
+    cur: Any = row
+    for part in path.split("."):
+        if isinstance(cur, dict) and part in cur:
+            cur = cur[part]
+        else:
+            return None
+    return cur
+
+
 def iter_hf_dataset(
     repo_id: str,
     config: Optional[str] = None,
@@ -356,6 +421,7 @@ def iter_hf_dataset(
     speaker_col: Optional[str] = None,
     streaming: bool = False,
     revision: Optional[str] = None,
+    data_files: Optional[str] = None,
 ) -> Iterator[Dict[str, Any]]:
     """Load or stream a generic Hugging Face speech dataset."""
     load_dataset = _import_load_dataset()
@@ -364,18 +430,20 @@ def iter_hf_dataset(
         kwargs: Dict[str, Any] = {"split": split_name, "streaming": streaming}
         if revision is not None:
             kwargs["revision"] = revision
+        if data_files is not None:
+            kwargs["data_files"] = data_files
         ds = load_dataset(repo_id, config, **kwargs) if config else load_dataset(repo_id, **kwargs)
         ds = _disable_hf_audio_decode(ds, audio_col)
         for idx, row in enumerate(ds):
-            audio_array, sample_rate, audio_path = _extract_hf_audio(row.get(audio_col))
-            text = str(row.get(text_col) or "")
-            raw_spk = row.get(speaker_col) if speaker_col else None
+            audio_array, sample_rate, audio_path = _extract_hf_audio(_get_nested(row, audio_col))
+            text = str(_get_nested(row, text_col) or "")
+            raw_spk = _get_nested(row, speaker_col) if speaker_col else None
             speaker = (
                 f"{source}_{raw_spk}"
                 if raw_spk is not None and str(raw_spk).strip() != ""
                 else source
             )
-            raw_id = row.get("sentence_id") or row.get("id")
+            raw_id = _get_nested(row, "sentence_id") or _get_nested(row, "id")
             utt_id = (
                 str(raw_id)
                 if raw_id is not None and str(raw_id).strip() != ""
@@ -404,6 +472,7 @@ def _split_and_write_manifests(
     val_ratio: float,
     seed: int,
     extra_summary: Optional[Dict[str, Any]] = None,
+    val_by_speaker: bool = False,
 ) -> Dict[str, Any]:
     rng = random.Random(seed)
     shuffled = list(rows)
@@ -415,18 +484,53 @@ def _split_and_write_manifests(
     else:
         val_count = 0
 
-    val_rows = shuffled[:val_count]
-    train_rows = shuffled[val_count:]
+    val_rows: List[Dict[str, Any]] = []
+    train_rows: List[Dict[str, Any]] = []
+    if val_by_speaker and val_count > 0:
+        by_speaker: Dict[str, List[Dict[str, Any]]] = {}
+        for row in shuffled:
+            spk = str(row.get("speaker") or "")
+            by_speaker.setdefault(spk, []).append(row)
+        if len(by_speaker) >= 2:
+            speaker_keys = list(by_speaker.keys())
+            rng.shuffle(speaker_keys)
+            val_speakers: Set[str] = set()
+            for spk in speaker_keys[:-1]:
+                if len(val_rows) >= val_count:
+                    break
+                spk_rows = by_speaker[spk]
+                if len(shuffled) - (len(val_rows) + len(spk_rows)) >= 1:
+                    val_rows.extend(spk_rows)
+                    val_speakers.add(spk)
+            if not val_rows:
+                smallest_spk = min(speaker_keys, key=lambda k: len(by_speaker[k]))
+                if len(by_speaker[smallest_spk]) < len(shuffled):
+                    val_rows.extend(by_speaker[smallest_spk])
+                    val_speakers.add(smallest_spk)
+            for spk in speaker_keys:
+                if spk not in val_speakers:
+                    train_rows.extend(by_speaker[spk])
+        else:
+            val_rows = shuffled[:val_count]
+            train_rows = shuffled[val_count:]
+    else:
+        val_rows = shuffled[:val_count]
+        train_rows = shuffled[val_count:]
 
     _write_jsonl(output_dir / "train.jsonl", train_rows)
     _write_jsonl(output_dir / "val.jsonl", val_rows)
 
     total_seconds = sum(float(row.get("duration", 0.0)) for row in rows)
+    lang_seconds: Dict[str, float] = {}
+    for row in rows:
+        lcode = str(row.get("lang") or "km").lower()
+        lang_seconds[lcode] = lang_seconds.get(lcode, 0.0) + float(row.get("duration", 0.0))
     summary: Dict[str, Any] = {
         "kept": len(rows),
         "train": len(train_rows),
         "val": len(val_rows),
         "total_hours": round(total_seconds / 3600.0, 4),
+        "lang_hours": {k: round(v / 3600.0, 4) for k, v in sorted(lang_seconds.items())},
     }
     if extra_summary:
         summary.update(extra_summary)
@@ -448,36 +552,47 @@ def prepare_dataset(
     trim_db: Optional[float] = 30.0,
     limit: Optional[int] = None,
     collapse_khmer_spaces: bool = False,
+    lang: str = "km",
+    max_clip_ratio: Optional[float] = 0.01,
+    min_cps: Optional[float] = None,
+    max_cps: Optional[float] = None,
+    max_hours: Optional[float] = None,
+    val_by_speaker: bool = False,
 ) -> Dict[str, Any]:
     """Clean, validate, save WAVs, and write train.jsonl, val.jsonl, and summary.json."""
     output_dir.mkdir(parents=True, exist_ok=True)
     wavs_dir = output_dir / "wavs"
     wavs_dir.mkdir(parents=True, exist_ok=True)
 
+    norm_lang = lang.lower().strip()
     text_normalizer = TextNormalizer()
     skipped: Counter[str] = Counter()
     kept: List[Dict[str, Any]] = []
     seen_ids: Set[str] = set()
+    kept_seconds = 0.0
+    max_seconds = float(max_hours) * 3600.0 if max_hours is not None else None
 
     for idx, item in enumerate(items):
         if limit is not None and idx >= limit:
             break
+        if max_seconds is not None and kept_seconds >= max_seconds:
+            break
 
         raw_text = str(item.get("text") or "").strip()
-        if not raw_text:
-            skipped["empty_text"] += 1
-            continue
-        if not has_khmer_text(raw_text):
-            skipped["no_khmer"] += 1
+        script_err = validate_transcript_script(raw_text, norm_lang)
+        if script_err is not None:
+            skipped[script_err] += 1
             continue
 
-        cleaned_text = clean_khmer_transcript(
+        cleaned_text = clean_transcript(
             raw_text,
+            lang=norm_lang,
             text_normalizer=text_normalizer,
             collapse_khmer_spaces=collapse_khmer_spaces,
         )
-        if not cleaned_text or not has_khmer_text(cleaned_text):
-            skipped["empty_text"] += 1
+        post_err = validate_transcript_script(cleaned_text, norm_lang)
+        if post_err is not None:
+            skipped["empty_text" if post_err != "wrong_script" else post_err] += 1
             continue
 
         audio_array = item.get("audio_array")
@@ -500,12 +615,21 @@ def prepare_dataset(
             min_duration=min_duration,
             max_duration=max_duration,
             trim_db=trim_db,
+            max_clip_ratio=max_clip_ratio,
         )
         if reason is not None or processed is None:
             skipped[reason or "audio_error"] += 1
             continue
 
-        source = _SAFE_ID_RE.sub("_", str(item.get("source") or "km"))
+        cps = len(cleaned_text.replace(" ", "")) / max(duration, 1e-6)
+        if min_cps is not None and cps < min_cps:
+            skipped["cps_too_low"] += 1
+            continue
+        if max_cps is not None and cps > max_cps:
+            skipped["cps_too_high"] += 1
+            continue
+
+        source = _SAFE_ID_RE.sub("_", str(item.get("source") or norm_lang))
         utt_id = _SAFE_ID_RE.sub("_", str(item.get("id") or f"{idx:06d}"))
         full_id = f"{source}_{utt_id}"
         if full_id in seen_ids:
@@ -526,15 +650,17 @@ def prepare_dataset(
                 "sample_rate": sample_rate,
                 "speaker": str(item.get("speaker") or source),
                 "source": source,
-                "lang": "km",
+                "lang": norm_lang,
             }
         )
+        kept_seconds += float(duration)
 
     return _split_and_write_manifests(
         kept,
         output_dir=output_dir,
         val_ratio=val_ratio,
         seed=seed,
+        val_by_speaker=val_by_speaker,
         extra_summary={
             "sample_rate": sample_rate,
             "skipped": dict(sorted(skipped.items())),
@@ -548,6 +674,7 @@ def merge_datasets(
     val_ratio: float = 0.05,
     seed: int = 42,
     collapse_khmer_spaces: bool = False,
+    val_by_speaker: bool = False,
 ) -> Dict[str, Any]:
     """Merge multiple prepared dataset folders into a single deduplicated dataset."""
     for src_dir in input_dirs:
@@ -612,6 +739,7 @@ def merge_datasets(
         output_dir=output_dir,
         val_ratio=val_ratio,
         seed=seed,
+        val_by_speaker=val_by_speaker,
         extra_summary={
             "sources": dict(sorted(source_counts.items())),
             "skipped": dict(sorted(skipped.items())),
@@ -731,6 +859,46 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional max number of raw items to process (for quick test runs).",
     )
     parser.add_argument(
+        "--lang",
+        default="km",
+        choices=list(SUPPORTED_LANGS),
+        help="Target language code for text validation/normalization (default: km).",
+    )
+    parser.add_argument(
+        "--hf-data-files",
+        default=None,
+        help="Optional HF data_files glob pattern for --dataset hf (e.g. 'EN/*.tar').",
+    )
+    parser.add_argument(
+        "--max-clip-ratio",
+        type=float,
+        default=0.01,
+        help="Reject clips where more than this fraction of samples saturate >= 0.999.",
+    )
+    parser.add_argument(
+        "--min-cps",
+        type=float,
+        default=None,
+        help="Optional minimum non-space characters per second filter.",
+    )
+    parser.add_argument(
+        "--max-cps",
+        type=float,
+        default=None,
+        help="Optional maximum non-space characters per second filter.",
+    )
+    parser.add_argument(
+        "--max-hours",
+        type=float,
+        default=None,
+        help="Stop preparing after collecting this many hours (useful for streaming replay).",
+    )
+    parser.add_argument(
+        "--val-by-speaker",
+        action="store_true",
+        help="Hold out whole speakers into val.jsonl when multiple speakers exist.",
+    )
+    parser.add_argument(
         "--collapse-khmer-spaces",
         action="store_true",
         help="Collapse spaces inserted between adjacent Khmer characters.",
@@ -753,6 +921,7 @@ def main(argv: Optional[List[str]] = None) -> Dict[str, Any]:
             val_ratio=args.val_ratio,
             seed=args.seed,
             collapse_khmer_spaces=args.collapse_khmer_spaces,
+            val_by_speaker=args.val_by_speaker,
         )
         print(json.dumps(summary, ensure_ascii=False, indent=2))
         return summary
@@ -781,6 +950,7 @@ def main(argv: Optional[List[str]] = None) -> Dict[str, Any]:
             speaker_col=args.speaker_col,
             streaming=args.streaming,
             revision=args.revision,
+            data_files=args.hf_data_files,
         )
     else:
         items = iter_fleurs_km(
@@ -798,6 +968,12 @@ def main(argv: Optional[List[str]] = None) -> Dict[str, Any]:
         seed=args.seed,
         limit=args.limit,
         collapse_khmer_spaces=args.collapse_khmer_spaces,
+        lang=args.lang,
+        max_clip_ratio=args.max_clip_ratio,
+        min_cps=args.min_cps,
+        max_cps=args.max_cps,
+        max_hours=args.max_hours,
+        val_by_speaker=args.val_by_speaker,
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return summary

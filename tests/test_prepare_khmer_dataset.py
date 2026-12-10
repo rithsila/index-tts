@@ -261,3 +261,127 @@ def test_merge_datasets_combines_dedups_and_rebuilds_manifests(tmp_path: Path):
     assert sorted(r["id"] for r in all_rows) == ["fleurs_100", "openslr42_100"]
     for row in all_rows:
         assert (merged_dir / row["audio_path"]).exists()
+
+
+def test_process_audio_array_rejects_clipped_audio():
+    clipped = np.ones(22050 * 2, dtype=np.float32)
+    _, _, reason = process_audio_array(clipped, orig_sr=22050, max_clip_ratio=0.01)
+    assert reason == "clipped"
+
+    clean, _, clean_reason = process_audio_array(
+        _sine_wave(2.0, sr=22050, amp=0.5), orig_sr=22050, max_clip_ratio=0.01
+    )
+    assert clean_reason is None
+    assert clean is not None
+
+
+def test_prepare_dataset_multilang_zh_en_and_max_hours(tmp_path: Path):
+    en_items = [
+        {"id": "e1", "audio_array": _sine_wave(2.0, 16000), "sample_rate": 16000, "text": "Hello World!", "speaker": "en1"},
+        {"id": "e2", "audio_array": _sine_wave(2.0, 16000), "sample_rate": 16000, "text": "១២៣៤", "speaker": "en1"},
+        {"id": "e3", "audio_array": _sine_wave(2.0, 16000), "sample_rate": 16000, "text": "Second Line!", "speaker": "en2"},
+        {"id": "e4", "audio_array": _sine_wave(2.0, 16000), "sample_rate": 16000, "text": "Should stop before this", "speaker": "en2"},
+    ]
+    en_out = tmp_path / "en_out"
+    en_summary = prepare_dataset(
+        en_items,
+        en_out,
+        lang="en",
+        val_ratio=0.5,
+        max_hours=3.0 / 3600.0,
+    )
+    assert en_summary["kept"] == 2
+    assert en_summary["skipped"] == {"wrong_script": 1}
+    assert en_summary["lang_hours"] == {"en": en_summary["total_hours"]}
+    en_rows = [json.loads(line) for line in (en_out / "train.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert en_rows[0]["lang"] == "en"
+    assert en_rows[0]["text"] in ("hello world!", "second line!")
+
+    zh_items = [
+        {"id": "z1", "audio_array": _sine_wave(2.0, 16000), "sample_rate": 16000, "text": "你好世界", "speaker": "zh1"},
+        {"id": "z2", "audio_array": _sine_wave(2.0, 16000), "sample_rate": 16000, "text": "English only", "speaker": "zh1"},
+    ]
+    zh_summary = prepare_dataset(zh_items, tmp_path / "zh_out", lang="zh", val_ratio=0.0)
+    assert zh_summary["kept"] == 1
+    assert zh_summary["skipped"] == {"wrong_script": 1}
+    assert "zh" in zh_summary["lang_hours"]
+
+
+def test_prepare_dataset_filters_speaking_rate_cps(tmp_path: Path):
+    items = [
+        {"id": "ok", "audio_array": _sine_wave(2.0, 16000), "sample_rate": 16000, "text": "សួស្តីកម្ពុជា", "speaker": "s1"},
+        {"id": "low", "audio_array": _sine_wave(10.0, 16000), "sample_rate": 16000, "text": "កខ", "speaker": "s1"},
+        {"id": "high", "audio_array": _sine_wave(1.5, 16000), "sample_rate": 16000, "text": "ក" * 80, "speaker": "s1"},
+    ]
+    summary = prepare_dataset(
+        items,
+        tmp_path / "cps_out",
+        lang="km",
+        min_cps=3.0,
+        max_cps=25.0,
+        val_ratio=0.0,
+    )
+    assert summary["kept"] == 1
+    assert summary["skipped"] == {"cps_too_high": 1, "cps_too_low": 1}
+
+
+def test_prepare_dataset_val_by_speaker_has_zero_overlap(tmp_path: Path):
+    items = [
+        {
+            "id": f"u_{spk}_{j}",
+            "audio_array": _sine_wave(2.0, 16000),
+            "sample_rate": 16000,
+            "text": "សួស្តីអ្នកទាំងអស់គ្នា",
+            "speaker": spk,
+        }
+        for spk in ("spk1", "spk2", "spk3")
+        for j in range(2)
+    ]
+    out_dir = tmp_path / "spk_split"
+    summary = prepare_dataset(items, out_dir, val_ratio=0.33, val_by_speaker=True, seed=42)
+    assert summary["kept"] == 6
+    assert summary["train"] > 0 and summary["val"] > 0
+
+    train_spks = {
+        json.loads(line)["speaker"]
+        for line in (out_dir / "train.jsonl").read_text(encoding="utf-8").splitlines()
+    }
+    val_spks = {
+        json.loads(line)["speaker"]
+        for line in (out_dir / "val.jsonl").read_text(encoding="utf-8").splitlines()
+    }
+    assert train_spks and val_spks
+    assert train_spks.isdisjoint(val_spks)
+
+
+def test_iter_hf_dataset_nested_columns_and_data_files(monkeypatch):
+    calls = []
+
+    def fake_load_dataset(*args, **kwargs):
+        calls.append((args, kwargs))
+        return [
+            {
+                "id": "em_utt1",
+                "mp3": {"array": _sine_wave(2.0, sr=16000), "sampling_rate": 16000},
+                "json": {"text": "Hello world!", "speaker": "em_spk1"},
+            }
+        ]
+
+    fake_datasets = types.SimpleNamespace(load_dataset=fake_load_dataset)
+    monkeypatch.setitem(sys.modules, "datasets", fake_datasets)
+
+    items = list(
+        iter_hf_dataset(
+            repo_id="amphion/Emilia-Dataset",
+            data_files="EN/*.tar",
+            audio_col="mp3",
+            text_col="json.text",
+            speaker_col="json.speaker",
+            streaming=True,
+        )
+    )
+    assert len(items) == 1
+    assert calls[0][1]["data_files"] == "EN/*.tar"
+    assert calls[0][1]["streaming"] is True
+    assert items[0]["text"] == "Hello world!"
+    assert items[0]["speaker"] == "Emilia-Dataset_em_spk1"
