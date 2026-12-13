@@ -8,6 +8,14 @@ from whisper.tokenizer import Tokenizer
 
 import tiktoken
 
+from indextts.utils.km_tokens import (
+    ID_TO_KM_TOKEN,
+    KM_BASE_ID,
+    KM_TOKEN_TO_ID,
+    is_khmer_char,
+    split_khmer_units,
+)
+
 LANGUAGES = {
     "en": "english",
     "zh": "chinese",
@@ -283,6 +291,7 @@ def get_tokenizer(
     language: Optional[str] = None,
     task: Optional[str] = None,  # Literal["transcribe", "translate", None]
     model_dir: str = "checkpoints",
+    khmer_char_tokens: bool = False,
 ) -> Tokenizer:
     if language is not None:
         language = language.lower()
@@ -303,9 +312,73 @@ def get_tokenizer(
 
     encoding = get_encoding(name=encoding_name, num_languages=num_languages, model_dir=model_dir)
 
-    return WhisperTokenizer(
+    tokenizer = WhisperTokenizer(
         encoding=encoding, num_languages=num_languages, language=language, task=task
     )
+    if khmer_char_tokens:
+        if encoding.n_vocab != KM_BASE_ID:
+            raise ValueError(
+                f"khmer_char_tokens needs base vocab {KM_BASE_ID}, got {encoding.n_vocab}"
+            )
+        return KhmerCharTokenizer(tokenizer)
+    return tokenizer
+
+
+class KhmerCharTokenizer:
+    """Wrap a WhisperTokenizer and give Khmer chars their own ids (v3).
+
+    Non-Khmer text (special tokens, spaces, Latin, Chinese) goes through the
+    base tokenizer unchanged. Khmer runs use the table in ``km_tokens``.
+    Khmer chars not in the table fall back to the base byte tokens.
+    """
+
+    def __init__(self, base: WhisperTokenizer):
+        self.base = base
+
+    def __getattr__(self, name):
+        return getattr(self.base, name)
+
+    @staticmethod
+    def _runs(text: str):
+        """Yield (is_khmer, run) pieces in order."""
+        start = 0
+        for i in range(1, len(text) + 1):
+            if i == len(text) or is_khmer_char(text[i]) != is_khmer_char(text[start]):
+                yield is_khmer_char(text[start]), text[start:i]
+                start = i
+
+    def encode(self, text: str, **kwargs):
+        if not any(is_khmer_char(ch) for ch in text):
+            return self.base.encode(text, **kwargs)
+        ids = []
+        for is_km, run in self._runs(text):
+            if not is_km:
+                ids.extend(self.base.encode(run, **kwargs))
+                continue
+            for unit in split_khmer_units(run):
+                tok = KM_TOKEN_TO_ID.get(unit)
+                if tok is not None:
+                    ids.append(tok)
+                else:
+                    ids.extend(self.base.encode(unit, **kwargs))
+        return ids
+
+    def decode(self, token_ids, **kwargs) -> str:
+        out = []
+        pending = []
+        for tok in list(token_ids):
+            tok = int(tok)
+            unit = ID_TO_KM_TOKEN.get(tok)
+            if unit is None:
+                pending.append(tok)
+                continue
+            if pending:
+                out.append(self.base.decode(pending, **kwargs))
+                pending = []
+            out.append(unit)
+        if pending:
+            out.append(self.base.decode(pending, **kwargs))
+        return "".join(out)
 
 
 class QwenTokenizer():

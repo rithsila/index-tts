@@ -481,6 +481,63 @@ def _replace_conv1d_with_lora(
     return replaced
 
 
+TEXT_ROW_PARAM_NAMES: Tuple[str, ...] = (
+    "text_embedding.weight",
+    "text_head.weight",
+    "text_head.bias",
+)
+
+
+class NewTextRowsGuard:
+    """Stage A for the Khmer v3 tokenizer: only new text rows may learn.
+
+    - Freezes every parameter except text_embedding.weight, text_head.weight
+      and text_head.bias.
+    - A gradient hook zeroes grads of old rows, so clip_grad_norm only sees
+      the new rows.
+    - ``restore()`` copies the old rows back after each optimizer step, so
+      weight decay / Adam can never change them (bit-exact).
+    """
+
+    def __init__(self, gpt: nn.Module, first_new: int, end_new: int):
+        if not 0 < first_new < end_new:
+            raise ValueError(f"bad new row range [{first_new}, {end_new})")
+        params = dict(gpt.named_parameters())
+        missing = [n for n in TEXT_ROW_PARAM_NAMES if n not in params]
+        if missing:
+            raise KeyError(f"missing params for new-text-rows: {missing}")
+        for param in gpt.parameters():
+            param.requires_grad = False
+
+        self.first_new = first_new
+        self.end_new = end_new
+        self.params: List[nn.Parameter] = []
+        self.snapshots: List[torch.Tensor] = []
+        self._hooks = []
+        for name in TEXT_ROW_PARAM_NAMES:
+            p = params[name]
+            if p.shape[0] < end_new:
+                raise ValueError(f"{name} has {p.shape[0]} rows, need >= {end_new}")
+            p.requires_grad = True
+            self.params.append(p)
+            self.snapshots.append(p.detach().clone())
+            self._hooks.append(p.register_hook(self._mask_grad))
+
+    def _mask_grad(self, grad: torch.Tensor) -> torch.Tensor:
+        mask = torch.zeros_like(grad)
+        mask[self.first_new : self.end_new] = 1
+        return grad * mask
+
+    @torch.no_grad()
+    def restore(self) -> None:
+        for p, snap in zip(self.params, self.snapshots):
+            p[: self.first_new].copy_(snap[: self.first_new])
+            p[self.end_new :].copy_(snap[self.end_new :])
+
+    def trainable_params(self) -> int:
+        return sum((self.end_new - self.first_new) * (p[0].numel()) for p in self.params)
+
+
 def apply_lora_to_gpt(
     gpt: UnifiedVoice,
     r: int = 16,
@@ -488,15 +545,23 @@ def apply_lora_to_gpt(
     dropout: float = 0.05,
     target_modules: Tuple[str, ...] = ("c_attn", "c_proj", "c_fc"),
     train_embeddings: bool = True,
+    train_text_head: bool = False,
 ) -> Dict[str, int]:
-    """Freeze base GPT weights and attach trainable LoRA adapters + key embeddings."""
+    """Freeze base GPT weights and attach trainable LoRA adapters + key embeddings.
+
+    train_text_head: also unfreeze text_head (needed for the Khmer v3 tokenizer,
+    where new text_head rows must learn).
+    """
     for param in gpt.parameters():
         param.requires_grad = False
 
     replaced = _replace_conv1d_with_lora(gpt.gpt, r, alpha, dropout, target_modules)
 
     if train_embeddings:
-        for attr in ("lang_embedding", "text_embedding", "mel_head", "final_norm"):
+        attrs = ["lang_embedding", "text_embedding", "mel_head", "final_norm"]
+        if train_text_head:
+            attrs.append("text_head")
+        for attr in attrs:
             mod = getattr(gpt, attr, None)
             if mod is not None:
                 for param in mod.parameters():
@@ -677,7 +742,11 @@ def run_extract(args: argparse.Namespace) -> None:
         gpt_for_emo.eval()
         print(f">> Precomputing frozen emo_vec using: {gpt_ckpt}")
 
-    tokenizer = get_tokenizer(multilingual=True, model_dir=str(model_dir))
+    tokenizer = get_tokenizer(
+        multilingual=True,
+        model_dir=str(model_dir),
+        khmer_char_tokens=bool(cfg.gpt.get("khmer_char_tokens", False)),
+    )
 
     for split in ("train", "val"):
         manifest_path = dataset_dir / f"{split}.jsonl"
@@ -886,12 +955,32 @@ def run_train(args: argparse.Namespace) -> None:
         load_checkpoint(gpt, str(gpt_ckpt))
         print(f">> Loaded base GPT checkpoint: {gpt_ckpt}")
     gpt = gpt.to(device)
-    if args.lora:
+    khmer_char_tokens = bool(cfg.gpt.get("khmer_char_tokens", False))
+    train_only = getattr(args, "train_only", None)
+    row_guard: Optional[NewTextRowsGuard] = None
+    if train_only == "new-text-rows":
+        if args.lora:
+            raise ValueError("--train-only new-text-rows cannot be used with --lora")
+        if not khmer_char_tokens:
+            raise ValueError("--train-only new-text-rows needs gpt.khmer_char_tokens: true in the config")
+        from indextts.utils.km_tokens import KM_BASE_ID, NUM_KM_TOKENS
+
+        row_guard = NewTextRowsGuard(gpt, KM_BASE_ID, KM_BASE_ID + NUM_KM_TOKENS)
+        total = sum(p.numel() for p in gpt.parameters())
+        print(
+            f">> Stage A (new-text-rows): rows [{KM_BASE_ID}, {KM_BASE_ID + NUM_KM_TOKENS}) of "
+            f"{', '.join(TEXT_ROW_PARAM_NAMES)} learn; {row_guard.trainable_params():,} / "
+            f"{total:,} effective trainable params"
+        )
+        if freeze_conditioning:
+            set_conditioning_eval(gpt)
+    elif args.lora:
         lora_stats = apply_lora_to_gpt(
             gpt,
             r=args.lora_r,
             alpha=args.lora_alpha,
             dropout=args.lora_dropout,
+            train_text_head=khmer_char_tokens,
         )
         pct = 100.0 * lora_stats["trainable_params"] / max(1, lora_stats["total_params"])
         print(
@@ -1036,6 +1125,8 @@ def run_train(args: argparse.Namespace) -> None:
             if step_idx % args.grad_accum == 0 or step_idx == len(train_loader):
                 torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
                 optimizer.step()
+                if row_guard is not None:
+                    row_guard.restore()
                 scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
                 global_step += 1
@@ -1148,6 +1239,13 @@ def build_parser() -> argparse.ArgumentParser:
     trn.add_argument("--warmup-steps", type=int, default=100)
     trn.add_argument("--text-loss-weight", type=float, default=0.01)
     trn.add_argument("--num-workers", type=int, default=2)
+    trn.add_argument(
+        "--train-only",
+        choices=["new-text-rows"],
+        default=None,
+        help="Stage A for the Khmer v3 tokenizer: train only the new Khmer rows of "
+        "text_embedding/text_head (old rows stay bit-exact).",
+    )
     trn.add_argument("--lora", action="store_true")
     trn.add_argument("--lora-r", type=int, default=16)
     trn.add_argument("--lora-alpha", type=float, default=32.0)

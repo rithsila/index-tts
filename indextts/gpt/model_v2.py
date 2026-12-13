@@ -309,7 +309,7 @@ class UnifiedVoice(nn.Module):
                  train_solo_embeddings=False, use_mel_codes_as_input=True,
                  checkpointing=True, types=1,
                  condition_num_latent=32, condition_type="perceiver", condition_module=None, emo_condition_module=None, use_accel=False,
-                 spk_cond_mode="conformer"):
+                 spk_cond_mode="conformer", khmer_char_tokens=False):
         """
         Args:
             layers: Number of layers in transformer stack.
@@ -331,6 +331,17 @@ class UnifiedVoice(nn.Module):
             condition_type: perceiver, gst or default encoder
         """
         super().__init__()
+        # khmer_char_tokens is a tokenizer setting (cfg.gpt). The model only checks
+        # that its text vocab is big enough for the extra Khmer ids.
+        self.khmer_char_tokens = bool(khmer_char_tokens)
+        if self.khmer_char_tokens:
+            from indextts.utils.km_tokens import KM_BASE_ID, NUM_KM_TOKENS
+
+            if number_text_tokens < KM_BASE_ID + NUM_KM_TOKENS:
+                raise ValueError(
+                    f"khmer_char_tokens needs number_text_tokens >= {KM_BASE_ID + NUM_KM_TOKENS}, "
+                    f"got {number_text_tokens}"
+                )
         self.number_text_tokens = number_text_tokens
         self.start_text_token = start_text_token
         self.stop_text_token = stop_text_token

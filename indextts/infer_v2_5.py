@@ -234,7 +234,11 @@ class IndexTTS2:
         self.bigvgan.eval()
         print(">> bigvgan weights restored from:", bigvgan_dir)
 
-        self.tokenizer = get_tokenizer(multilingual=True, model_dir=self.model_dir)
+        self.tokenizer = get_tokenizer(
+            multilingual=True,
+            model_dir=self.model_dir,
+            khmer_char_tokens=bool(self.cfg.gpt.get("khmer_char_tokens", False)),
+        )
         self.ja_text_process = JapaneseG2PProcessor(g2p_ratio=0)
         self.text_process = TextNormalizer(enable_glossary=True)
         self.text_process.load()
