@@ -1,9 +1,10 @@
 ---
 name: indextts-khmer-pipeline
 description: >-
-  Use when preparing Khmer speech datasets (OpenSLR-42, Google FLEURS km_kh,
-  Common Voice or local TSV), extracting frozen acoustic/text features, or
-  fine-tuning IndexTTS-2.5 GPT with 12 GB LoRA or full fine-tuning.
+  Use when preparing Khmer speech datasets, extracting frozen features,
+  fine-tuning IndexTTS-2.5 GPT (LoRA / full / v2 replay), or working on the
+  Khmer v3 char tokenizer (km_tokens, vocab expand, shard re-tokenize,
+  Stage A new-text-rows training, Vast.ai v3 pipeline).
 ---
 
 # IndexTTS-2.5 Khmer Dataset & GPT Training Pipeline
@@ -61,3 +62,24 @@ Run offline CPU tests for dataset prep and LoRA/GPT training:
 ```bash
 uv run --extra test pytest tests/test_prepare_khmer_dataset.py tests/test_finetune_khmer_gpt.py -v
 ```
+
+## v2 / v3 Runbooks
+
+- v2 (frozen conditioning + 20% zh/en replay): [docs/KHMER_V2_TRAINING_RUNBOOK.md](../../../docs/KHMER_V2_TRAINING_RUNBOOK.md)
+- v3 char tokenizer plan + decisions: [docs/KHMER_V3_TOKENIZER_PLAN.md](../../../docs/KHMER_V3_TOKENIZER_PLAN.md)
+- v3 Vast.ai pipeline (resumable, 9 phases): `tools/run_khmer_v3_vast.sh` + [docs/KHMER_V3_TRAINING_RUNBOOK.md](../../../docs/KHMER_V3_TRAINING_RUNBOOK.md)
+- Eval with PASS/FAIL: `tools/eval_khmer_v2.py --stage verify|generate|all`
+
+## Khmer v3 Char Tokenizer — Contracts
+
+1. `indextts/utils/km_tokens.py`: 127 tokens (U+1780–U+17DD minus U+17B4/B5, + 35 `្`+consonant), ids **60509–60635**. **Never reorder.** `tests/test_km_tokens.py` pins the SHA256. To change it, add a new `KM_TOKENS_VERSION`.
+2. Opt-in only: `get_tokenizer(..., khmer_char_tokens=cfg.gpt.get("khmer_char_tokens", False))`. When it is off, ids must stay byte-identical to v1/v2.
+3. v3 checkpoints need `checkpoints_25/config_khmer_v3.yaml` (`number_text_tokens: 60636`, `khmer_char_tokens: true`). Loading v3 with `config.yaml` fails on shape.
+4. `load_checkpoint(strict=False)` still fails on **shape** mismatch. After a vocab change, run `tools/expand_khmer_vocab.py`. The old extra row (index old_n) moves to the new last index. New rows = mean of the old byte-token rows.
+5. Feature shards store `text_tokens`, which decode back to text. Use `tools/retokenize_khmer_shards.py` (no audio extraction). zh/en ids must not change.
+6. Stage A: `train --train-only new-text-rows` (lr 1e-4). Only the new rows learn, and old rows are restored each step (bit-exact). Stage B: normal full fine-tune from the Stage A `gpt_best.pth`.
+
+## Local Mac Smoke (17 GB RAM)
+
+- Full GPT training on MPS at batch >= 4 uses about 17 GB and freezes the Mac. For a local smoke test, use **batch 1, 8 shortest km + 4 zh clips, 1 epoch** (it takes about 5 min, including the 3.3 GB saves). Real training runs on Vast.ai.
+- After a smoke run, compare `gpt_best.pth` to the init checkpoint: old rows are equal, new rows changed, other tensors unchanged. Then delete the ckpt folder (about 11 GB).

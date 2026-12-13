@@ -21,6 +21,7 @@ Repository rules and coding patterns for `index-tts` (IndexTTS-2 / IndexTTS-2.5)
 - Mark tests requiring CUDA or downloaded checkpoints with `@pytest.mark.gpu` so CI and Mac dev (`-m "not gpu"`) skip them cleanly.
 - Never import `webui.py` in non-GPU tests — importing it requires the optional `gradio` extra and triggers checkpoint loading. Use `ast.parse` checks like `tests/test_webui_syntax.py` and `tests/test_webui_handlers.py`.
 - Keep standalone text normalizers (e.g. `indextts/utils/km_tn.py`) stdlib-only (`re`, `typing`) so unit tests run fast without heavy audio/ML imports.
+- `tests/` is not a package: never `from tests.test_x import ...`. Copy small helpers (e.g. `_tiny_gpt`) into the new test file instead.
 
 ## Codebase Patterns & Pitfalls
 
@@ -29,6 +30,8 @@ Repository rules and coding patterns for `index-tts` (IndexTTS-2 / IndexTTS-2.5)
 - **Audio saving:** Write 22050 Hz mono 16-bit PCM WAVs via `save_pcm_wav` (`indextts/utils/common.py`) or stdlib `wave` + `int16` scaling; avoid raw `torchaudio.save` with int16 tensors (torchaudio >= 2.9 TorchCodec shim saturates audio).
 - **GPT architecture (`indextts/gpt/model_v2.py`):** `UnifiedVoice` uses HuggingFace `Conv1D` (`weight.shape == (in_features, out_features)`), `spk_cond_mode="campplus"`, `lang_embedding`, and `{"model": state_dict}` checkpoints (`indextts/utils/checkpoint.py`).
 - **Gradio handlers (`webui.py`):** Helper functions whose return value is subscripted must never return a bare `gr.update()`; multi-output handlers must never return `{}` on early exit.
+- **Khmer v3 tokenizer:** the `indextts/utils/km_tokens.py` order is a model contract (ids 60509–60635, SHA256-pinned test). Keep `khmer_char_tokens` opt-in (default off = v1/v2 ids unchanged). Any `number_text_tokens` change needs `tools/expand_khmer_vocab.py`, because `strict=False` does not skip shape mismatches.
+- **Mac limits:** this 17 GB Mac cannot full-train the GPT (batch 4 → swap freeze). Use tiny batch-1 smoke runs locally and train on Vast.ai.
 
 ## Communication & Style
 
