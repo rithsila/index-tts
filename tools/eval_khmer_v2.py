@@ -128,16 +128,28 @@ def check_audio(metrics: Dict[str, float], lang: str, text: str) -> List[str]:
     return reasons
 
 
-def parse_models(arg: str) -> List[Tuple[str, Path]]:
-    out: List[Tuple[str, Path]] = []
+def parse_models(arg: str) -> List[Tuple[str, Path, Optional[Path]]]:
+    """Parse ``name=ckpt[@cfg]`` comma-separated model specs."""
+    out: List[Tuple[str, Path, Optional[Path]]] = []
     for item in arg.split(","):
         item = item.strip()
         if not item:
             continue
         if "=" not in item:
-            raise ValueError(f"model spec must be name=path, got: {item}")
-        name, path = item.split("=", 1)
-        out.append((name.strip(), Path(path.strip())))
+            raise ValueError(f"model spec must be name=path[@cfg], got: {item}")
+        name, spec = item.split("=", 1)
+        name, spec = name.strip(), spec.strip()
+        if not name or not spec:
+            raise ValueError(f"model spec must be name=path[@cfg], got: {item}")
+        if "@" in spec:
+            ckpt_str, cfg_str = spec.rsplit("@", 1)
+            ckpt_str, cfg_str = ckpt_str.strip(), cfg_str.strip()
+            if not ckpt_str or not cfg_str:
+                raise ValueError(f"model spec must be name=path[@cfg], got: {item}")
+            cfg: Optional[Path] = Path(cfg_str)
+        else:
+            ckpt_str, cfg = spec, None
+        out.append((name, Path(ckpt_str), cfg))
     if not out:
         raise ValueError("no models given")
     return out
@@ -172,7 +184,8 @@ def stage_verify(ckpt: Path, base: Optional[Path]) -> Dict[str, object]:
     sd = _state_dict(obj)
     tensors = {k: v for k, v in sd.items() if torch.is_tensor(v)}
     non_finite = [k for k, v in tensors.items() if v.is_floating_point() and not torch.isfinite(v).all()]
-    meta = {k: obj.get(k) for k in ("epoch", "global_step", "val_loss", "val_by_lang")} if isinstance(obj, dict) else {}
+    raw_meta = obj.get("meta") if isinstance(obj, dict) and isinstance(obj.get("meta"), dict) else obj
+    meta = {k: raw_meta.get(k) for k in ("epoch", "global_step", "val_loss", "val_by_lang")} if isinstance(raw_meta, dict) else {}
     t1: Dict[str, object] = {
         "tensors": len(tensors),
         "non_finite": non_finite[:10],
@@ -195,7 +208,7 @@ def stage_verify(ckpt: Path, base: Optional[Path]) -> Dict[str, object]:
 # ---------------------------------------------------------------- stage: generate
 
 def stage_generate(
-    models: Sequence[Tuple[str, Path]],
+    models: Sequence[Tuple[str, Path] | Tuple[str, Path, Optional[Path]]],
     prompts: Dict[str, Path],
     model_dir: Path,
     out_dir: Path,
@@ -209,12 +222,20 @@ def stage_generate(
 
     cases = [c for c in TEST_CASES if not case_ids or c[0] in case_ids]
     rows: List[Dict[str, object]] = []
-    for name, ckpt in models:
+    for entry in models:
+        if len(entry) == 2:
+            name, ckpt = entry
+            cfg = None
+        else:
+            name, ckpt, cfg = entry
         if not ckpt.is_file():
             raise FileNotFoundError(f"{name}: checkpoint not found: {ckpt}")
-        print(f"\n== Loading model '{name}' from {ckpt}")
+        cfg_path = cfg if cfg is not None else (model_dir / "config.yaml")
+        if not cfg_path.is_file():
+            raise FileNotFoundError(f"{name}: config not found: {cfg_path}")
+        print(f"\n== Loading model '{name}' from {ckpt} (cfg: {cfg_path})")
         tts = IndexTTS2(
-            cfg_path=str(model_dir / "config.yaml"),
+            cfg_path=str(cfg_path),
             model_dir=str(model_dir),
             device=device,
             gpt_checkpoint=str(ckpt),
@@ -300,7 +321,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--models",
         type=str,
         default="base=checkpoints_25/gpt.pth,v1=checkpoints_25/gpt_best.pth,v2=checkpoints_25/khmer_v2/gpt_best.pth",
-        help="Comma list name=path for generation.",
+        help="Comma list name=path[@cfg] for generation.",
     )
     p.add_argument("--model-dir", type=Path, default=Path("checkpoints_25"))
     p.add_argument("--prompt", type=Path, default=None, help="Default reference WAV (5-10 s, clean).")

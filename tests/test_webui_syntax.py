@@ -1,4 +1,5 @@
 import ast
+import os
 from pathlib import Path
 
 
@@ -74,3 +75,44 @@ def test_duration_factor_control_is_hidden_for_v2():
         and assigned_component(node.body, "Slider")
     )
     assert assigned_component(duration_control.orelse, "State")
+
+
+def test_resolve_webui_cfg_path_picks_v3_without_importing_webui(tmp_path):
+    webui_path, source = _webui_source()
+    tree = ast.parse(source, filename=str(webui_path))
+    fn_node = next(
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "resolve_webui_cfg_path"
+    )
+    mod = ast.Module(body=[fn_node], type_ignores=[])
+    ns = {"os": os}
+    exec(compile(mod, str(webui_path), "exec"), ns)
+    resolve = ns["resolve_webui_cfg_path"]
+
+    model_dir = tmp_path / "checkpoints_25"
+    model_dir.mkdir()
+    default_cfg = model_dir / "config.yaml"
+    v3_cfg = model_dir / "config_khmer_v3.yaml"
+    default_cfg.write_text("gpt: {}\n", encoding="utf-8")
+    v3_cfg.write_text("gpt: {khmer_char_tokens: true}\n", encoding="utf-8")
+
+    assert resolve(str(model_dir)) == str(default_cfg)
+    assert resolve(str(model_dir), gpt_checkpoint="checkpoints_25/gpt.pth") == str(default_cfg)
+    assert resolve(str(model_dir), gpt_checkpoint="checkpoints_25/khmer_v3/gpt.pth") == str(v3_cfg)
+    assert resolve(str(model_dir), cfg_path="custom.yaml", gpt_checkpoint="checkpoints_25/khmer_v3/gpt.pth") == "custom.yaml"
+
+
+def test_build_tts_uses_resolve_webui_cfg_path():
+    webui_path, source = _webui_source()
+    tree = ast.parse(source, filename=str(webui_path))
+    build_tts = next(
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "build_tts"
+    )
+    called = {
+        node.func.id
+        for node in ast.walk(build_tts)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    }
+    assert "resolve_webui_cfg_path" in called
+    assert "IndexTTS2" in called

@@ -25,6 +25,8 @@ parser.add_argument("--verbose", action="store_true", default=False, help="Enabl
 parser.add_argument("--port", type=int, default=7860, help="Port to run the web UI on")
 parser.add_argument("--host", type=str, default="0.0.0.0", help="Host to run the web UI on")
 parser.add_argument("--model_dir", type=str, default="./checkpoints", help="Model checkpoints directory")
+parser.add_argument("--cfg_path", type=str, default=None, help="Optional config YAML path (auto-picks config_khmer_v3.yaml for v3 checkpoints)")
+parser.add_argument("--gpt_checkpoint", type=str, default=None, help="Optional GPT checkpoint path (v2.5 only)")
 parser.add_argument("--version", type=str, default="2.5", choices=["2", "2.5"], help="Model version to use")
 parser.add_argument("--fp16", action="store_true", default=False, help="Use FP16 for inference if available")
 parser.add_argument("--deepspeed", action="store_true", default=False, help="Use DeepSpeed to accelerate if available")
@@ -53,6 +55,9 @@ if cmd_args.accel:
 
 if cmd_args.torch_compile:
     _require_optional_extra("torch_compile", "triton", "uv sync --extra torch_compile")
+
+if cmd_args.gpt_checkpoint and cmd_args.version != "2.5":
+    parser.error("--gpt_checkpoint is only supported with --version 2.5")
 
 REQUIRED_FILES = {
     "2": ["bpe.model", "gpt.pth", "s2mel.pth", "wav2vec2bert_stats.pt"],
@@ -139,13 +144,35 @@ if LOW_VRAM:
         print(">> Emotion control from a text description is unavailable; pass --qwen_emo to force it.")
 
 
+def resolve_webui_cfg_path(model_dir, cfg_path=None, gpt_checkpoint=None):
+    """Choose cfg_path, picking config_khmer_v3.yaml automatically for v3 checkpoints."""
+    if cfg_path:
+        return cfg_path
+    if gpt_checkpoint:
+        norm = os.path.normpath(gpt_checkpoint).lower()
+        base = os.path.basename(norm)
+        if "khmer_v3" in norm or "_v3" in base or base.startswith("v3"):
+            v3_cfg = os.path.join(model_dir, "config_khmer_v3.yaml")
+            if os.path.isfile(v3_cfg):
+                return v3_cfg
+    return os.path.join(model_dir, "config.yaml")
+
+
 def build_tts(use_accel=False, use_torch_compile=False):
     """Build an IndexTTS2 instance with the requested acceleration options."""
     import torch
 
+    selected_cfg = resolve_webui_cfg_path(
+        cmd_args.model_dir,
+        cfg_path=cmd_args.cfg_path,
+        gpt_checkpoint=cmd_args.gpt_checkpoint,
+    )
+    if not os.path.isfile(selected_cfg):
+        raise FileNotFoundError(f"Config file not found: {selected_cfg}")
+
     kwargs = dict(
         model_dir=cmd_args.model_dir,
-        cfg_path=os.path.join(cmd_args.model_dir, "config.yaml"),
+        cfg_path=selected_cfg,
         use_deepspeed=cmd_args.deepspeed,
         use_cuda_kernel=cmd_args.cuda_kernel,
         use_accel=use_accel,
@@ -157,6 +184,8 @@ def build_tts(use_accel=False, use_torch_compile=False):
         if HALF_PRECISION and not use_bf16:
             print(">> BF16 is not supported on this device, falling back to full precision.")
         kwargs["use_bf16"] = use_bf16
+        if cmd_args.gpt_checkpoint:
+            kwargs["gpt_checkpoint"] = cmd_args.gpt_checkpoint
     else:
         kwargs["use_fp16"] = HALF_PRECISION
     return IndexTTS2(**kwargs)
