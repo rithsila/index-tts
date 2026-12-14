@@ -6,6 +6,7 @@ Repository rules and coding patterns for `index-tts` (IndexTTS-2 / IndexTTS-2.5)
 
 - Keep `main` clean for upstream PRs; do Khmer feature work on `feat/khmer-support`.
 - Never stage `.serena/`, `outputs/`, `checkpoints*/*` (except `*.yaml`), or `.env*` (blocked by `.git/hooks/pre-commit`).
+- Never stage `NOTE.md` or local scratch files containing API/HF tokens (triggers GitHub Push Protection).
 - Keep commits small, focused, and free of unrelated file edits.
 
 ## Environment & Commands
@@ -32,6 +33,7 @@ Repository rules and coding patterns for `index-tts` (IndexTTS-2 / IndexTTS-2.5)
 - **Gradio handlers (`webui.py`):** Helper functions whose return value is subscripted must never return a bare `gr.update()`; multi-output handlers must never return `{}` on early exit.
 - **Khmer v3 tokenizer:** the `indextts/utils/km_tokens.py` order is a model contract (ids 60509–60635, SHA256-pinned test). Keep `khmer_char_tokens` opt-in (default off = v1/v2 ids unchanged). Any `number_text_tokens` change needs `tools/expand_khmer_vocab.py`, because `strict=False` does not skip shape mismatches.
 - **Mac limits:** this 17 GB Mac cannot full-train the GPT (batch 4 → swap freeze). Use tiny batch-1 smoke runs locally and train on Vast.ai.
+- **HTTP server (`indextts/server.py`):** keep stdlib-only `ThreadingHTTPServer`, `use_qwen_emo=False`, `allow_local_paths=False` default (opt-in `--allow-local-paths` + audio extensions only), LRU-64 sha256 ref WAV cache for `cache_spk_audio_prompt`, `collapse_khmer_word_spaces` + greedy decoding (`do_sample=False, num_beams=1`) for `lang="km"`, and never pass both `emo_vector` and `emo_audio_prompt`.
 
 ## Communication & Style
 

@@ -7,6 +7,7 @@ from contextlib import contextmanager
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import threading
 import urllib.error
@@ -22,7 +23,9 @@ from indextts.server import (  # noqa: E402
     SAMPLE_RATE,
     ServerConfig,
     SpeakerRefCache,
+    _is_parent_alive,
     create_server,
+    main as server_main,
     parse_config,
 )
 from indextts.utils.common import PCM16_MAX, save_pcm_wav  # noqa: E402
@@ -493,7 +496,29 @@ def test_local_paths_opt_in_and_extension_validation(tmp_path):
     bad_ref_err = json.loads(bad_ext_ref_body.decode("utf-8"))["error"]
     bad_emo_err = json.loads(bad_ext_emo_body.decode("utf-8"))["error"]
     missing_err = json.loads(missing_body.decode("utf-8"))["error"]
+    assert bad_ref_err
     assert str(secret_txt) not in bad_ref_err
     assert "/etc/passwd" not in bad_emo_err
     assert str(missing_wav) not in missing_err
+
+
+def test_parent_pid_flag_and_watchdog_check(monkeypatch):
+    monkeypatch.delenv("INDEXTTS_PARENT_PID", raising=False)
+    assert parse_config([]).parent_pid == 0
+    assert parse_config(["--parent-pid", "12345"]).parent_pid == 12345
+
+    assert _is_parent_alive(0) is True
+    assert _is_parent_alive(-1) is True
+    assert _is_parent_alive(os.getpid()) is True
+    assert _is_parent_alive(99999999) is False
+
+    called = False
+
+    def _fail_factory(_config):
+        nonlocal called
+        called = True
+        return FakeIndexTTS2()
+
+    assert server_main(["--parent-pid", "99999999"], engine_factory=_fail_factory) == 0
+    assert called is False
 

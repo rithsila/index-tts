@@ -18,6 +18,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 from typing import Any, Callable, Optional
 from urllib.parse import urlsplit
 import uuid
@@ -62,6 +63,7 @@ class ServerConfig:
     khmer_greedy: bool = True
     khmer_default_calm: float = 0.0
     allow_local_paths: bool = False
+    parent_pid: int = 0
 
 
 class SpeakerRefCache:
@@ -574,7 +576,71 @@ def build_parser() -> argparse.ArgumentParser:
         default=_is_env_truthy("INDEXTTS_ALLOW_LOCAL_PATHS"),
         help="Allow refAudioPath/emoAudioPath local file paths (default: False; env INDEXTTS_ALLOW_LOCAL_PATHS)",
     )
+    parser.add_argument(
+        "--parent-pid",
+        type=int,
+        default=int(os.environ.get("INDEXTTS_PARENT_PID", "0") or "0"),
+        help="Exit automatically if this parent PID terminates (0 = disabled)",
+    )
     return parser
+
+
+def _is_parent_alive(parent_pid: int) -> bool:
+    """Return True if parent PID watching is disabled or the parent process is alive."""
+    if parent_pid <= 0:
+        return True
+    if sys.platform == "win32":
+        import ctypes
+
+        synchronize = 0x100000
+        handle = ctypes.windll.kernel32.OpenProcess(synchronize, False, parent_pid)
+        if not handle:
+            return False
+        try:
+            wait_timeout = 0x00000102
+            return ctypes.windll.kernel32.WaitForSingleObject(handle, 0) == wait_timeout
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+    try:
+        os.kill(parent_pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _start_parent_watchdog(
+    parent_pid: int,
+    server: ThreadingHTTPServer,
+    poll_interval_sec: float = 2.0,
+) -> Optional[threading.Thread]:
+    """Shut down cleanly when the parent process dies so port 8766 is not orphaned."""
+    if parent_pid <= 0:
+        return None
+
+    def _watch() -> None:
+        while _is_parent_alive(parent_pid):
+            time.sleep(poll_interval_sec)
+        print(
+            f">> Parent process {parent_pid} exited; shutting down IndexTTS-2.5 server.",
+            file=sys.stderr,
+            flush=True,
+        )
+        try:
+            # Run shutdown() on a helper thread so exiting during cold model load never deadlocks.
+            shutdown_thread = threading.Thread(target=server.shutdown, daemon=True)
+            shutdown_thread.start()
+            shutdown_thread.join(timeout=2.0)
+            server.server_close()
+        finally:
+            os._exit(0)
+
+    thread = threading.Thread(target=_watch, name="indextts-parent-watchdog", daemon=True)
+    thread.start()
+    return thread
 
 
 def parse_config(argv: Optional[list[str]] = None) -> ServerConfig:
@@ -593,6 +659,7 @@ def parse_config(argv: Optional[list[str]] = None) -> ServerConfig:
         khmer_greedy=bool(args.khmer_greedy),
         khmer_default_calm=float(args.khmer_default_calm),
         allow_local_paths=bool(args.allow_local_paths),
+        parent_pid=int(args.parent_pid),
     )
 
 
@@ -603,7 +670,10 @@ def main(
     engine_factory: Optional[Callable[[ServerConfig], Any]] = None,
 ) -> int:
     config = parse_config(argv)
+    if config.parent_pid > 0 and not _is_parent_alive(config.parent_pid):
+        return 0
     server = create_server(config, engine=engine, engine_factory=engine_factory)
+    _start_parent_watchdog(config.parent_pid, server)
     host, port = server.server_address[:2]
     print(f">> IndexTTS-2.5 HTTP server listening on http://{host}:{port}", file=sys.stderr, flush=True)
     try:
