@@ -182,3 +182,32 @@ User verdict:
 4. **All outputs still have a broken (foreign) Khmer accent.** User believes the main cause is now the **training dataset** (95% NXKMER, short effective training), not the reference or decoding.
 
 Next (v4, plan first): audit the Khmer dataset (speaker mix, native quality, transcript match, final consonants `-ច/-ញ`, clusters like `ហ្វ`), then decide on cleaner native data and longer training.
+
+---
+
+## 5. v4 gates: data and decoder checks (2026-12-14, listened by user)
+
+Scripts and audio: `outputs/v4_gates/` (not committed).
+
+**Data facts:**
+1. NXKMER has 455 h, 101,316 clips, 38 native speakers. v2/v3 used only about 123 h (58,261 clips).
+2. Cause: `--max-duration 14.5` keeps 57% of clips but only 27% of hours. NXKMER clips average 16.0 s (median 12.3 s, max 40 s). The model limit is 1815 codes (about 72 s).
+3. Final `-ច` / `-ញ` are common (3,153 / 1,707 in 5.4k clips), so rare data is not the cause.
+4. FLEURS had 0 clips in the local sample. Check before the next prep.
+5. Some NXKMER transcripts look wrong (for example `ពោះ` for `ព្រោះ`). The user has not confirmed this yet.
+
+**Listening gates (user verdict):**
+
+| test | result |
+|---|---|
+| Raw NXKMER (5 speakers) | ✅ native |
+| Ladder clip 2/3/5: L1 vocoder, L2 s2mel own voice, L3 + 25 Hz codes | ✅ native |
+| L4: speaker 067 codes + news voice prompt (copy-synth) | ❌ not native |
+| B1 news sample + own style / B2 own sample + news style | ✅ native, but they still sound like the NXKMER speaker (80–91%), not the news voice |
+| **A: v3 GPT + ref (NXKMER 067, NXKMER 073, News today)** | ✅ **all 3 acceptable**. News output = 89% CAMPPlus match to the news voice |
+
+**Conclusion:**
+1. The vocoder, s2mel, and 25 Hz codes keep native Khmer.
+2. L4 fails because the codes of one speaker are forced into another voice. Normal inference never does this, because the GPT makes codes for the target voice. So copy-synth with a different voice is **not a fair gate**.
+3. Current accepted setup: v3 + clean 10 s native ref + no emo vector + greedy (`do_sample=False`, `num_beams=1`).
+4. No paid training now. v4-lite later (about $1.8–2.3: +100 h NXKMER clips of 14.5–25 s, features extracted on the Mac, 2 epochs from v3 on Vast) only to fix specific wrong words.
