@@ -2,13 +2,19 @@
 
 import json
 from pathlib import Path
-from typing import List, Sequence
+import sys
+import types
+from typing import Any, List, Sequence, Tuple
 
 import numpy as np
+import torch
 
+import tools.build_movie_dataset as bmd
 from tools.build_movie_dataset import (
+    DEFAULT_PYANNOTE_MODEL,
     build_movie_dataset,
     build_parser,
+    diarize_audio_pyannote,
     estimate_snr_db,
     merge_and_bound_segments,
     remove_overlapping_intervals,
@@ -151,13 +157,117 @@ def test_cli_parser_defaults_and_overrides():
     parser = build_parser()
     args = parser.parse_args(["--input-dir", "v_in"])
     assert args.segmenter == "pyannote"
+    assert args.pyannote_model == "pyannote/speaker-diarization-community-1"
     assert args.asr_model == "seanghay/Qwen3-ASR-0.6B-Khmer"
     assert args.collapse_khmer_spaces is True
     assert args.val_by_speaker is True
 
     ovr = parser.parse_args(
-        ["--input-dir", "v_in", "--segmenter", "vad", "--no-collapse-khmer-spaces", "--resume"]
+        [
+            "--input-dir",
+            "v_in",
+            "--segmenter",
+            "vad",
+            "--pyannote-model",
+            "pyannote/speaker-diarization-3.1",
+            "--no-collapse-khmer-spaces",
+            "--resume",
+        ]
     )
     assert ovr.segmenter == "vad"
+    assert ovr.pyannote_model == "pyannote/speaker-diarization-3.1"
     assert ovr.collapse_khmer_spaces is False
     assert ovr.resume is True
+
+
+def test_get_pyannote_pipeline_supports_v4_token_and_v3_use_auth_token(monkeypatch):
+    calls: List[Tuple[str, dict]] = []
+
+    class FakePipelineV4:
+        def to(self, _device: Any) -> None:
+            return None
+
+        @classmethod
+        def from_pretrained(cls, checkpoint: str, token: str | None = None):
+            calls.append((checkpoint, {"token": token}))
+            return cls()
+
+    class FakePipelineV3:
+        def to(self, _device: Any) -> None:
+            return None
+
+        @classmethod
+        def from_pretrained(cls, checkpoint: str, use_auth_token: str | None = None):
+            calls.append((checkpoint, {"use_auth_token": use_auth_token}))
+            return cls()
+
+    fake_mod = types.ModuleType("pyannote.audio")
+    fake_pkg = types.ModuleType("pyannote")
+    fake_pkg.audio = fake_mod  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "pyannote", fake_pkg)
+    monkeypatch.setitem(sys.modules, "pyannote.audio", fake_mod)
+
+    monkeypatch.setattr(bmd, "_PYANNOTE_PIPELINE_CACHE", {})
+    fake_mod.Pipeline = FakePipelineV4  # type: ignore[attr-defined]
+    bmd._get_pyannote_pipeline(hf_token="hf_test", device="cpu")
+    assert calls[-1] == (DEFAULT_PYANNOTE_MODEL, {"token": "hf_test"})
+
+    monkeypatch.setattr(bmd, "_PYANNOTE_PIPELINE_CACHE", {})
+    fake_mod.Pipeline = FakePipelineV3  # type: ignore[attr-defined]
+    bmd._get_pyannote_pipeline(hf_token="hf_test", device="cpu")
+    assert calls[-1] == (DEFAULT_PYANNOTE_MODEL, {"use_auth_token": "hf_test"})
+
+
+def test_diarize_audio_pyannote_uses_waveform_and_speaker_diarization_overlap_drop(tmp_path: Path):
+    seen_inputs: List[Any] = []
+
+    class FakeTurn:
+        def __init__(self, start: float, end: float) -> None:
+            self.start = start
+            self.end = end
+
+    class FakeAnnotation:
+        def __init__(self, tracks: List[Tuple[float, float, str]]) -> None:
+            self._tracks = tracks
+
+        def itertracks(self, yield_label: bool = False):
+            assert yield_label is True
+            for start, end, speaker in self._tracks:
+                yield FakeTurn(start, end), None, speaker
+
+    class FakeDiarizeOutput:
+        def __init__(self) -> None:
+            self.speaker_diarization = FakeAnnotation(
+                [
+                    (0.0, 4.0, "SPEAKER_00"),
+                    (2.0, 5.0, "SPEAKER_01"),
+                ]
+            )
+            self.exclusive_speaker_diarization = FakeAnnotation(
+                [
+                    (0.0, 3.0, "SPEAKER_00"),
+                    (3.0, 5.0, "SPEAKER_01"),
+                ]
+            )
+
+    def fake_pipeline(inp: Any) -> FakeDiarizeOutput:
+        seen_inputs.append(inp)
+        return FakeDiarizeOutput()
+
+    audio = _speech_like_wave(5.0, sr=16000)
+    turns = diarize_audio_pyannote(
+        tmp_path / "dummy.wav",
+        pipeline=fake_pipeline,
+        audio=audio,
+        sr=16000,
+        overlap_pad=0.05,
+        min_duration=1.5,
+    )
+
+    assert len(seen_inputs) == 1
+    assert isinstance(seen_inputs[0], dict)
+    assert isinstance(seen_inputs[0]["waveform"], torch.Tensor)
+    assert seen_inputs[0]["waveform"].dtype == torch.float32
+    assert tuple(seen_inputs[0]["waveform"].shape) == (1, 80000)
+    assert seen_inputs[0]["sample_rate"] == 16000
+    assert turns == [(0.0, 1.95, "SPEAKER_00")]

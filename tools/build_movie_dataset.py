@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+import inspect
 import json
 import math
 import os
@@ -26,7 +27,8 @@ from tools.prepare_khmer_dataset import (
 )
 
 AUDIO_EXTENSIONS: Tuple[str, ...] = (".wav", ".flac", ".mp3", ".m4a", ".ogg")
-_PYANNOTE_PIPELINE_CACHE: Dict[Tuple[str, str], Any] = {}
+DEFAULT_PYANNOTE_MODEL = "pyannote/speaker-diarization-community-1"
+_PYANNOTE_PIPELINE_CACHE: Dict[Tuple[str, str, str], Any] = {}
 
 
 def discover_audio_files(input_dir: Path) -> List[Path]:
@@ -181,24 +183,29 @@ def estimate_snr_db(audio: np.ndarray, sr: int, frame_ms: float = 25.0) -> float
     return float(20.0 * math.log10((p90 + 1e-8) / (p10 + 1e-8)))
 
 
-def _get_pyannote_pipeline(hf_token: Optional[str], device: Optional[str]) -> Any:
+def _get_pyannote_pipeline(
+    hf_token: Optional[str],
+    device: Optional[str],
+    model_id: str = DEFAULT_PYANNOTE_MODEL,
+) -> Any:
     try:
         from pyannote.audio import Pipeline
         import torch
     except ImportError as exc:
         raise ImportError(
-            "pyannote.audio is required for --segmenter pyannote. "
-            "Run with: uv run --with pyannote.audio --with qwen-asr python tools/build_movie_dataset.py ..."
+            "pyannote.audio>=4.0 is required for --segmenter pyannote. "
+            "Run with: uv run --with 'pyannote.audio>=4.0' --with qwen-asr python tools/build_movie_dataset.py ..."
         ) from exc
 
     resolved_dev = device or ("cuda" if torch.cuda.is_available() else "cpu")
     token = hf_token or os.environ.get("HF_TOKEN")
-    cache_key = (resolved_dev, token or "")
+    cache_key = (model_id, resolved_dev, token or "")
     if cache_key not in _PYANNOTE_PIPELINE_CACHE:
-        pipeline = Pipeline.from_pretrained(
-            "pyannote/speaker-diarization-3.1",
-            use_auth_token=token,
-        )
+        params = inspect.signature(Pipeline.from_pretrained).parameters
+        if "token" in params:
+            pipeline = Pipeline.from_pretrained(model_id, token=token)
+        else:
+            pipeline = Pipeline.from_pretrained(model_id, use_auth_token=token)
         pipeline.to(torch.device(resolved_dev))
         _PYANNOTE_PIPELINE_CACHE[cache_key] = pipeline
     return _PYANNOTE_PIPELINE_CACHE[cache_key]
@@ -212,10 +219,25 @@ def diarize_audio_pyannote(
     min_duration: float = 1.5,
     max_duration: float = 14.0,
     merge_gap: float = 0.4,
+    model_id: str = DEFAULT_PYANNOTE_MODEL,
+    audio: Optional[np.ndarray] = None,
+    sr: Optional[int] = None,
+    pipeline: Optional[Any] = None,
 ) -> List[Tuple[float, float, str]]:
     """Run pyannote diarization, drop overlapping speech, and return clean turns."""
-    pipeline = _get_pyannote_pipeline(hf_token=hf_token, device=device)
-    diarization = pipeline(str(audio_path))
+    if pipeline is None:
+        pipeline = _get_pyannote_pipeline(hf_token=hf_token, device=device, model_id=model_id)
+
+    if audio is not None and sr is not None:
+        import torch
+
+        mono = np.ascontiguousarray(np.asarray(audio, dtype=np.float32).reshape(-1))
+        waveform = torch.from_numpy(mono).unsqueeze(0)
+        diarization = pipeline({"waveform": waveform, "sample_rate": int(sr)})
+    else:
+        diarization = pipeline(str(audio_path))
+
+    # Keep speaker_diarization (not exclusive_speaker_diarization) so overlaps are dropped cleanly.
     annotation = getattr(diarization, "speaker_diarization", diarization)
     turns = [
         (float(turn.start), float(turn.end), str(speaker))
@@ -313,6 +335,7 @@ def build_movie_dataset(
     input_dir: Path,
     output_dir: Path,
     segmenter: str = "pyannote",
+    pyannote_model: str = DEFAULT_PYANNOTE_MODEL,
     transcriber: Optional[Callable[[Sequence[Path]], Sequence[str]]] = None,
     asr_model: str = "seanghay/Qwen3-ASR-0.6B-Khmer",
     asr_batch_size: int = 16,
@@ -379,6 +402,9 @@ def build_movie_dataset(
                 min_duration=min_duration,
                 max_duration=max_duration,
                 merge_gap=merge_gap,
+                model_id=pyannote_model,
+                audio=audio,
+                sr=int(sr),
             )
         elif segmenter == "vad":
             turns = segment_audio_vad(
@@ -489,6 +515,7 @@ def build_movie_dataset(
         extra_summary={
             "source_files": len(audio_files),
             "sample_rate": sample_rate,
+            "pyannote_model": pyannote_model if segmenter == "pyannote" else None,
             "skipped": dict(sorted(skipped.items())),
         },
     )
@@ -510,6 +537,11 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["pyannote", "vad"],
         default="pyannote",
         help="Speaker diarization + overlap filter ('pyannote') or energy VAD ('vad').",
+    )
+    parser.add_argument(
+        "--pyannote-model",
+        default=DEFAULT_PYANNOTE_MODEL,
+        help="HuggingFace pyannote diarization pipeline model ID.",
     )
     parser.add_argument("--asr-model", default="seanghay/Qwen3-ASR-0.6B-Khmer")
     parser.add_argument("--asr-batch-size", type=int, default=16)
@@ -538,6 +570,7 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
         input_dir=args.input_dir,
         output_dir=args.output_dir,
         segmenter=args.segmenter,
+        pyannote_model=args.pyannote_model,
         asr_model=args.asr_model,
         asr_batch_size=args.asr_batch_size,
         device=args.device,
