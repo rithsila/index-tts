@@ -13,6 +13,10 @@ Runs end-to-end Khmer data prep (`tools/prepare_khmer_dataset.py`) and two-stage
 
 ## Reference Docs
 
+- Current status, benchmarks & roadmap: [docs/KHMER_MODEL_STATUS.md](../../../docs/KHMER_MODEL_STATUS.md)
+- Dubbing & standalone HTTP server guide: [docs/KHMER_DUBBING_GUIDE.md](../../../docs/KHMER_DUBBING_GUIDE.md)
+- Accent, speed & decoder gate findings: [docs/KHMER_ACCENT_ANALYSIS.md](../../../docs/KHMER_ACCENT_ANALYSIS.md)
+- Postponed v4 / v4-lite plan: [docs/KHMER_V4_PLAN.md](../../../docs/KHMER_V4_PLAN.md)
 - Local/Remote RTX 3060 12 GB guide: [docs/KHMER_RTX3060_GUIDE.md](../../../docs/KHMER_RTX3060_GUIDE.md)
 - Cloud GPU guide (RunPod / Vast.ai / Colab): [docs/KHMER_CLOUD_TRAINING.md](../../../docs/KHMER_CLOUD_TRAINING.md)
 - Roadmap & language map: [docs/KHMER_DEV_GUIDE.md](../../../docs/KHMER_DEV_GUIDE.md)
@@ -63,11 +67,12 @@ Run offline CPU tests for dataset prep and LoRA/GPT training:
 uv run --extra test pytest tests/test_prepare_khmer_dataset.py tests/test_finetune_khmer_gpt.py -v
 ```
 
-## v2 / v3 Runbooks
+## v2 / v3 Runbooks & Serving
 
 - v2 (frozen conditioning + 20% zh/en replay): [docs/KHMER_V2_TRAINING_RUNBOOK.md](../../../docs/KHMER_V2_TRAINING_RUNBOOK.md)
 - v3 char tokenizer plan + decisions: [docs/KHMER_V3_TOKENIZER_PLAN.md](../../../docs/KHMER_V3_TOKENIZER_PLAN.md)
 - v3 Vast.ai pipeline (resumable, 9 phases): `tools/run_khmer_v3_vast.sh` + [docs/KHMER_V3_TRAINING_RUNBOOK.md](../../../docs/KHMER_V3_TRAINING_RUNBOOK.md)
+- Standalone dubbing HTTP server: `indextts/server.py` (`uv run indextts-server --host 127.0.0.1 --port 8766`, defaults to v3 config + greedy + space collapse for `km`)
 - Eval with PASS/FAIL: `tools/eval_khmer_v2.py --stage verify|generate|all`
 
 ## Khmer v3 Char Tokenizer — Contracts

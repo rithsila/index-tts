@@ -55,12 +55,18 @@ Default values work well for most voices. Open this panel only if you want to tu
 
 ---
 
-## 3. Tips for Best Results (Especially Khmer `KM`)
+## 3. Tips for Best Results (Especially Khmer `KM` v3)
 
-- Use a **5–10 second** clean Khmer reference clip with **no background music or echo**.
+- **Start WebUI with v3 files:**
+  ```bash
+  uv run --extra webui python webui.py --model_dir checkpoints_25 --cfg_path checkpoints_25/config_khmer_v3.yaml --gpt_checkpoint checkpoints_25/khmer_v3/gpt.pth --host 127.0.0.1
+  ```
+- **Best Khmer (`KM`) decoding settings:** Open **`Advanced generation parameter settings`**, uncheck **`do_sample`** (`False`), and set **`num_beams = 1`** (greedy decoding gives clearer Khmer).
+- **Voice Reference:** Use a **5–10 second** clean native Khmer clip with **no background music or echo**. For short character clips (`<2 s`), join 3–5 clean lines together into one 5–10 s file.
 - Keep **`Same as the voice reference`** and **`Duration Factor = 1`** first.
-- Test short, clear sentences before trying long paragraphs.
+- Test short, clear sentences (1–2 sentences) before trying long paragraphs.
 - Click the **download icon** (top-right corner of **`Synthesis Result`**) to save the generated `.wav` file.
+- For full dubbing tips and the standalone HTTP server (`indextts-server`), see [KHMER_DUBBING_GUIDE.md](KHMER_DUBBING_GUIDE.md).
 
 ---
 
